@@ -994,12 +994,13 @@ class TrajectoryRoutingPipeline:
                             thread_pool, _process_cluster_worker, local_X, False
                         )
                         cluster_futures.append(fut)
-                        cluster_meta.append(valid_items)
+                        # 桶标识随任务一起入队，供结果处理时的日志定位（场景-App）
+                        cluster_meta.append((scenario, app, valid_items))
 
             if cluster_futures:
                 self.log(f"正在并发执行 {len(cluster_futures)} 个 (场景-App) 分桶的层次聚类...")
                 cluster_results = await asyncio.gather(*cluster_futures)
-                for valid_items, (labels, _) in zip(cluster_meta, cluster_results):
+                for (scenario, app, valid_items), (labels, _) in zip(cluster_meta, cluster_results):
                     labels = np.asarray(labels)
                     # 门控驱动的簇对合并（方案 3.3(c) 两步近似：聚类先过分割，
                     # 门控在簇对层做高置信合并；分字段向量按 global_index 取对齐行）
@@ -1026,7 +1027,8 @@ class TrajectoryRoutingPipeline:
                     )
                     if decisions:
                         merged_pairs = sum(1 for d in decisions if d["merge"])
-                        self.log(f"门控合并：桶内 {len(set(labels.tolist()))} 簇 → "
+                        self.log(f"门控合并（场景 {scenario}-app {app}）：桶内 "
+                                 f"{len(set(labels.tolist()))} 簇 → "
                                  f"{len(set(new_labels[new_labels != -1].tolist()))} 簇，"
                                  f"执行合并 {merged_pairs} 对")
                     for it, label in zip(valid_items, new_labels):
