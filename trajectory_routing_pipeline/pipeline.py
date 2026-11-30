@@ -1004,6 +1004,7 @@ class TrajectoryRoutingPipeline:
                     # 门控驱动的簇对合并（方案 3.3(c) 两步近似：聚类先过分割，
                     # 门控在簇对层做高置信合并；分字段向量按 global_index 取对齐行）
                     g_indices = [it['global_index'] for it in valid_items]
+                    local_X = global_X[g_indices]
                     local_target = target_X[g_indices]
                     local_action = action_X[g_indices]
                     # 任一成员缺分字段向量时该桶门控退化为宁分不合（保持过分割现状）
