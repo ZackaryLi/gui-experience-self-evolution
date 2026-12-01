@@ -261,50 +261,6 @@ PREDEFINED_SCENARIO_CATEGORIES = [
     }
 ]
 
-def build_scenario_classify_prompt(user_command: str, categories=None) -> str:
-    """
-    构建用于分类的详细 Prompt。
-    使用 System Prompt 规范行为，明确输出 JSON 格式。
-    """
-    # 将类别列表格式化为清晰的字符串
-    if categories is None:
-        categories = PREDEFINED_SCENARIO_CATEGORIES
-    categories_str = ""
-    for idx, cat in enumerate(categories, 1):
-        categories_str += f"{idx}. 【{cat['name']}】: {cat['description']}\n"
-
-    prompt = f"""你是一个专业的意图理解与指令分类引擎。你的任务是分析用户的指令，并将其严格归类到预定义的类别中。
-
-### 预定义类别列表：
-{categories_str}
-
-### 分析与分类规则：
-1. 仔细阅读用户的指令，理解其核心意图与诉求。
-2. 将该意图与上述预定义类别进行对比。
-3. 选择最贴切的一个类别。如果指令包含多个意图，请选择最主要或最先出现的意图。
-4. 绝对不允许编造预定义列表中没有的类别名称。如果实在无法匹配，请统一分类为“未知类别”。
-5. 简明扼要地给出你分类的理由（Reason）。
-6. 若你认为用户指令需要归类到 `其他类`，你需要进行如下操作
-    6.1 在输出的 `reason_content` 字段额外分析这样的用户指令应该归为什么类别
-    6.2 在输出的 `reason_content` 中分析这个新的类别是否与原来的类别尽可能地正交，不存在过多的类别重合
-    6.3 在 `reason` 的 `possible_new_category` 字段中输出这个新类别的名称（若你没有将指令归为 `其他类`，则输出空字符串）
-7. 注意，如果归为 `其他类`，你不能够直接在 `category` 中输出你认为应该合理的新类别，而是在此严格输出 `其他类`，并在 `possible_new_category` 中输出你认为的新类别！
-
-### 输出格式要求：
-你必须以纯 JSON 格式输出结果，不要包含任何 Markdown 标记（如 ```json ），也不要输出任何额外的解释性文字。必须严格符合以下 JSON 结构：
-{{
-    "category": "类别名称（必须严格等于上述预定义名称之一）",
-    "reason": {{
-        "reason_content": "你的分类理由（限50字以内）",
-        "possible_new_category": "若 category 为 `其他类` 你需要重新将用户指令定义出一种合理的类别（若没有归为`其他类`，则输出空字符串）"
-    }}
-}}
-
-### 用户指令：
-"{user_command}"
-"""
-    return prompt
-
 def build_batch_scenario_classify_prompt(user_commands: t.List[t.Dict[str, str]], categories=None) -> str:
     """
     构建用于批量分类的详细 Prompt。
@@ -350,86 +306,6 @@ def build_batch_scenario_classify_prompt(user_commands: t.List[t.Dict[str, str]]
 {commands_str}
 """
     return prompt
-
-def build_intent_recognition_prompt(user_command: str) -> str:
-    """
-    构建用于分类的详细 Prompt。
-    使用 System Prompt 规范行为，明确输出 JSON 格式。
-    """
-    prompt = f"""
-### 角色定义
-你是一个专业的用户意图理解与指令分类专家，你将接收到一个用户输入给智能手机 GUI Agent 系统的自然语言指令。
-
-### 任务目标
-你的任务是消除自然语言中的冗余描述，将口语化的指令转化为高度结构化、标准化的意图特征集。具体需要：
-1. 详细分析用户的指令逻辑；
-2. 提取出用户指令所要求执行的核心动作（Core Action）；
-3. 提取出用户指令所表示的具体目标或页面（Target）；
-4. 提取出指令中的约束条件、属性特征或特定要求（Attributes）。
-
-### 提取规范
-- **Core Action**：用精简的动宾短语概括核心动作（如“搜索商品”、“签到”、“点外卖”），尽可能只出现一种核心动作，非必要不要提取出【action_1 并 action_2】的情况！
-- **Target**：动作直接作用的客体、特定功能模块或目标页面（如“深睡重力眼罩”、“蚂蚁森林”、“个人中心”）
-- **Attributes**：以数组形式列出所有修饰性条件，包括排序规则、时间限制、商品规格、数据提取要求等。无约束条件则返回空数组。
-- **Core Intent**：基于以上三点，总结用户核心意图，采用动宾短语，如果有必要，加入一些 Attributes 内的限定词，尽可能简简洁！
-
-### 提取**注意事项**
-- 在提取规范字段下的内容中不要提及 app 的名称！
-- 提取出的内容要尽可能地通用！
-- 不要提取出 Target 的具体名称，而是一种抽象可泛化的概况性描述；
-- 不要提取出 Core Action 所作用的具体对象，要进行通用描述；
-- 提取出的 Attributes 也要具有一定的通用性和概括性，不要具体化！
-- 提取完 Core Action、Target 和 Attributes 后，总结提炼出一个简短且通用的核心意图！不要具体化，要具有概括性！
-- 尽量不要出现描述性的形容词！
-
-### 输出格式
-你必须严格输出合法的 JSON 格式数据，包含以下键值，不要输出任何解释性文本：
-{{
-  "core_action": "string",
-  "target": "string",
-  "attributes": ["string", "string"],
-  "core_intent": "string"
-}}
-
-### 示例 (Few-Shot)
-
-输入：在抖音中搜索“深睡重力眼罩”，按销量排序，查看排名前几位的商品列表，提取商品名称、价格、销量和店铺名称。
-输出：
-{{
-  "core_action": "搜索并提取信息",
-  "target": "深睡重力眼罩",
-  "attributes": ["按销量排序", "提取商品名称、价格、销量、店铺名称"]
-}}
-
-输入：去支付宝里的蚂蚁森林帮我收一下能量，顺便看看有没有好友的能量可以偷。
-输出：
-{{
-  "core_action": "收集能量",
-  "target": "蚂蚁森林",
-  "attributes": ["收取个人能量", "偷取好友能量"]
-}}
-
-输入：打开美团外卖，点一杯瑞幸咖啡的生椰拿铁，大杯，少冰，不加糖，送到公司。
-输出：
-{{
-  "core_action": "点外卖",
-  "target": "瑞幸咖啡-生椰拿铁",
-  "attributes": ["大杯", "少冰", "不加糖", "配送至公司"]
-}}
-
-输入：帮我看一下明天的天气怎么样，需不需要带伞？
-输出：
-{{
-  "core_action": "查询天气",
-  "target": "明天的天气状况",
-  "attributes": ["确认是否需要带伞"]
-}}
-
-### 输入指令
-[{user_command}]
-"""
-    return prompt
-
 
 def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]]) -> str:
     """
@@ -591,21 +467,6 @@ def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]
     return prompt
 
 
-
-
-
-def build_intent_summary_prompt_backup(intents_str: str):
-
-    return f"""你是一个业务意图分析专家。以下是属于同一个聚类簇内的几个多样性代表意图描述。
-你的任务是：提炼出一个能概括并统一这些意图的名称。
-要求：
-1. 提取的名字必须与原本的意图描述高度相似，提取其核心诉求。
-2. 必须且只能输出这一个概括后的名称，绝对不要输出任何解释说明、标点符号或其他多余文字。
-3. 名字尽量保持在 10 个字以内。
-
-意图列表：
-{intents_str}"""
-
 def build_intent_summary_prompt(intents_str: str, instruction_samples: t.Optional[t.List[str]] = None):
     """任务卡式簇命名（方案 3.5）：name + scope + exclusions 三字段输出。
 
@@ -726,4 +587,65 @@ def build_cluster_merge_verdict_prompt(
 # 输出要求
 只输出合法 JSON（不要 markdown 标记、不要解释文字）：
 {{"can_merge": true 或 false, "reason": "判定理由，限40字", "boundary_case": "若判 false，指出是哪组指令与其他指令路径不同，限30字，判 true 则为空字符串"}}
+"""
+
+
+def build_batch_cluster_merge_verdict_prompt(
+        pairs: t.List[t.Dict[str, t.Any]],
+) -> str:
+    """
+    构建批量簇合并裁决 Prompt（治疗 2：一次调用判多对簇，降调用量一个量级）。
+
+    输入 pairs 格式示例：
+      [{"id": "pair_0", "instructions_a": [...], "instructions_b": [...]}, ...]
+    判定口径与单对版 build_cluster_merge_verdict_prompt 完全一致。
+    """
+    pairs_str = ""
+    for item in pairs:
+        str_a = "\n".join(f"  - {x}" for x in item["instructions_a"])
+        str_b = "\n".join(f"  - {x}" for x in item["instructions_b"])
+        pairs_str += f"""
+====================
+[簇对 ID: {item['id']}]
+簇 A 的指令样本：
+{str_a}
+簇 B 的指令样本：
+{str_b}
+====================
+"""
+
+    n = len(pairs)
+    return f"""
+你是手机 GUI Agent 的任务等价性判定专家。以下是聚类系统中 {n} 对候选簇的
+用户原始指令采样。请**独立**判定每一对簇（对与对之间互不影响）。
+
+# 判定问题（对每一对簇）
+这两个簇里的任务，能否用**同一条固定的执行步骤方案**完成？
+
+# 判定标准
+1. **同一任务**：该对簇所有指令的操作路径一致（进入相同页面、点击相同类型
+   的入口、走相同的交互链路），仅表述、平台、具体参数（商品名、联系人名等）
+   不同——可以为它们生成一条共用经验方案，判 can_merge=true；
+2. **不同任务**：只要存在指令需要进入不同的页面、点击不同的入口、或需要
+   显著不同的操作步骤（如"修改昵称"与"修改个性签名"入口不同），就不能共用
+   一条方案，判 can_merge=false；
+3. 拿不准时一律判 false（错合会让经验方案对部分任务必然错误，错分只是
+   数据摊薄，代价更小）。
+
+# 待判定的批量簇对
+{pairs_str}
+
+# 输出要求
+必须输出一个合法的 JSON 数组 (Array)，为每一对输入的簇对生成对应的判定
+对象，包含输入的 `id` 键值以便映射。不要 markdown 标记，不要额外解释：
+
+[
+  {{
+    "id": "对应的簇对ID",
+    "can_merge": true 或 false,
+    "reason": "判定理由，限40字",
+    "boundary_case": "若判 false，指出是哪组指令与其他指令路径不同，限30字，判 true 则为空字符串"
+  }},
+  ...
+]
 """

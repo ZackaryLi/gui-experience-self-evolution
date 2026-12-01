@@ -28,7 +28,8 @@ import numpy as np
 class BandedGatingConfig:
     """带宽式门控全部阈值（占位默认值，待基准校准）"""
     # 灰度带边界：作用于拼接向量（聚类主度量）的簇中心余弦相似度
-    s_high: float = 0.93          # 免检合并上界：中心相似度 ≥ 此值直接允许合并候选
+    s_high: float = 0.95          # 免检合并上界：中心相似度 ≥ 此值直接允许合并候选
+                                  # （bge-m3 分布压缩，近邻任务对轻易 0.93+，宁高勿低）
     s_low: float = 0.80           # 免拆下界：中心相似度 ≤ 此值直接互斥
     # AND 门控两路阈值（分字段向量余弦相似度）
     t_target: float = 0.80        # target 路：任务边界主信号，阈值从严
@@ -166,7 +167,7 @@ def merge_gated_clusters(
     compound_flags: 每条样本的复合任务标记（行序与 labels 一致，可为 None
     ——缺失时视为全非复合，兼容旧缓存）。簇的复合性 = 簇内任一成员为复合
     （复合条目混进简单簇本身就是待裁决信号，从严标记）。
-    返回 (新标签, 裁决记录列表)。
+    返回 (新标签, 裁决记录列表, 逐对门控裁决 {（原簇对）: band})。
 
     合并规则：只合并"过分割本应同簇"的对——即两簇中心相似度落在
     [s_low 之上] 且通过门控（free_pass 或 gated_pass）。复合-非复合的
@@ -265,4 +266,9 @@ def merge_gated_clusters(
         for idx in idx_list:
             new_labels[idx] = new_label_by_root[r]
 
-    return new_labels, decision_log
+    # 逐对门控裁决导出（治疗 1）：键 = (原簇对)，值 = band。
+    # 供下游 LLM 裁决候选生成消费——gated_block（门控已用分字段证据判"不合"）
+    # 的对不再重复送 LLM 复核；compound_deferred / gated_error 仍需 LLM 介入
+    pair_bands: t.Dict[t.Tuple[int, int], str] = {(a, b): v.band for a, b, v in verdicts}
+
+    return new_labels, decision_log, pair_bands

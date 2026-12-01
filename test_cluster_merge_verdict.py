@@ -54,6 +54,38 @@ class TestClusterMergeVerdictPrompt(unittest.TestCase):
         self.assertIn("拿不准时一律判 false", prompt)
 
 
+class TestBatchVerdictPrompt(unittest.TestCase):
+    """批量裁决 prompt（治疗 2）"""
+
+    def test_batch_prompt_renders_all_pairs_with_ids(self):
+        pairs = [
+            {"id": "pair_0", "instructions_a": ["帮我改一下昵称"],
+             "instructions_b": ["把名字改成张三"]},
+            {"id": "pair_1", "instructions_a": ["去淘宝签到"],
+             "instructions_b": ["把个性签名改成热爱生活"]},
+        ]
+        prompt = ipr.build_batch_cluster_merge_verdict_prompt(pairs)
+        # 两对簇的指令与 ID 全部进入 prompt
+        self.assertIn("[簇对 ID: pair_0]", prompt)
+        self.assertIn("[簇对 ID: pair_1]", prompt)
+        self.assertIn("帮我改一下昵称", prompt)
+        self.assertIn("把个性签名改成热爱生活", prompt)
+        # 判定口径与单对版一致，输出为 JSON 数组带 id 映射
+        self.assertIn("同一条固定的执行步骤方案", prompt)
+        self.assertIn("拿不准时一律判 false", prompt)
+        self.assertIn('"id"', prompt)
+        self.assertIn('"can_merge": true 或 false', prompt)  # 输出 schema 完整渲染
+        # 独立判定指令（防批内串扰）
+        self.assertIn("独立", prompt)
+
+    def test_batch_prompt_single_pair_compatible(self):
+        """单对输入也按批量格式渲染（批大小为 1 的退化场景）"""
+        pairs = [{"id": "pair_0", "instructions_a": ["A指令"], "instructions_b": ["B指令"]}]
+        prompt = ipr.build_batch_cluster_merge_verdict_prompt(pairs)
+        self.assertIn("1 对候选簇", prompt)
+        self.assertIn("[簇对 ID: pair_0]", prompt)
+
+
 class TestVerdictApplyLogic(unittest.TestCase):
     """裁决应用逻辑（与 pipeline 内 union-find 段一致的独立验证）"""
 

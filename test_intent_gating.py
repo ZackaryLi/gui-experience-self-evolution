@@ -144,7 +144,7 @@ class TestGateClusterPair(unittest.TestCase):
         labels = np.array([0, 0, 1, 1])
         flags = np.array([False, True, False, False])  # C0 因成员 1 复合而整簇从严
         monitor = {}
-        new_labels, _ = merge_gated_clusters(
+        new_labels, _, _ = merge_gated_clusters(
             self.config, labels, comp, comp, comp,
             cluster_monitor=monitor, compound_flags=flags)
         # 保持两簇分裂
@@ -156,7 +156,7 @@ class TestGateClusterPair(unittest.TestCase):
         comp = np.stack([_unit_vec(0.0), _unit_vec(0.01), _unit_vec(0.02), _unit_vec(0.03)])
         labels = np.array([0, 0, 1, 1])
         monitor = {}
-        new_labels, _ = merge_gated_clusters(
+        new_labels, _, _ = merge_gated_clusters(
             self.config, labels, comp, comp, comp, cluster_monitor=monitor,
             compound_flags=None)
         # 全非复合 → 免检档直接合并
@@ -178,11 +178,30 @@ class TestMergeGatedClusters(unittest.TestCase):
         labels = np.array([0, 0, 1, 1])
         field = np.ones((4, 8), dtype=np.float32)
         monitor = {}
-        new_labels, decisions = merge_gated_clusters(
+        new_labels, decisions, pair_bands = merge_gated_clusters(
             self.config, labels, comp, field, field, cluster_monitor=monitor)
         self.assertEqual(new_labels.tolist(), [0, 0, 0, 0])
-        self.assertTrue(any(d["merge"] for d in decisions))
-        self.assertIn("gate_gated_pass_pairs", monitor)
+        # 逐对门控裁决导出（治疗 1）：灰度带通过的对记录为 gated_pass
+        self.assertEqual(pair_bands.get((0, 1)), "gated_pass")
+
+    def test_default_s_high_is_0_95(self):
+        """默认免检上界为 0.95（治疗 3 配套：bge-m3 近邻任务轻易 0.93+，宁高勿低）"""
+        self.assertEqual(BandedGatingConfig().s_high, 0.95)
+        self.assertEqual(BandedGatingConfig().s_low, 0.80)
+
+    def test_pair_bands_records_blocked_verdicts(self):
+        """gated_block 的对也必须出现在 pair_bands——供下游候选生成跳过冗余裁决"""
+        comp = np.stack([_unit_vec(0.0), _unit_vec(0.1), _unit_vec(0.5), _unit_vec(0.6)])
+        labels = np.array([0, 0, 1, 1])
+        # target 路跨簇正交 → 灰度带拦截
+        target = np.stack([_unit_vec(0.0), _unit_vec(0.1),
+                           _unit_vec(np.pi / 2), _unit_vec(np.pi / 2)])
+        action = np.ones((4, 8), dtype=np.float32)
+        new_labels, _, pair_bands = merge_gated_clusters(
+            self.config, labels, comp, target, action)
+        self.assertEqual(pair_bands.get((0, 1)), "gated_block")
+        # 拦截对保持分裂
+        self.assertEqual(len(set(new_labels.tolist())), 2)
 
     def test_no_merge_when_field_diverges(self):
         """分字段向量分歧 → 门控拦截，簇保持分裂（宁分不合）"""
@@ -193,7 +212,7 @@ class TestMergeGatedClusters(unittest.TestCase):
                            _unit_vec(np.pi / 2), _unit_vec(np.pi / 2 + 0.1)])
         action = np.ones((4, 8), dtype=np.float32)
         monitor = {}
-        new_labels, decisions = merge_gated_clusters(
+        new_labels, decisions, pair_bands = merge_gated_clusters(
             self.config, labels, comp, target, action, cluster_monitor=monitor)
         # 保持两簇分裂
         self.assertEqual(len(set(new_labels.tolist())), 2)
@@ -205,7 +224,7 @@ class TestMergeGatedClusters(unittest.TestCase):
         comp = np.stack([_unit_vec(0.0), _unit_vec(0.5), _unit_vec(np.pi / 2)])
         labels = np.array([0, 1, -1])
         monitor = {}
-        new_labels, _ = merge_gated_clusters(
+        new_labels, _, _ = merge_gated_clusters(
             self.config, labels, comp, None, None, cluster_monitor=monitor)
         self.assertEqual(new_labels[2], -1)
 
@@ -217,7 +236,7 @@ class TestMergeGatedClusters(unittest.TestCase):
                          _unit_vec(0.6)])                    # C2
         labels = np.array([0, 0, 1, 2])
         field = np.ones((4, 8), dtype=np.float32)
-        new_labels, decisions = merge_gated_clusters(
+        new_labels, decisions, pair_bands = merge_gated_clusters(
             self.config, labels, comp, field, field)
         # C0 与 C1 免检合并；C2 是否并入取决于其中心相似度是否过带与门控
         self.assertEqual(new_labels[0], new_labels[1])  # C0 成员同簇
