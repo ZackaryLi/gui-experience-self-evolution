@@ -16,6 +16,7 @@ import json
 import sys
 
 from .bootstrap import bootstrap_from_caches
+from .ingest import run_ingest
 
 
 def main(argv=None) -> int:
@@ -32,6 +33,12 @@ def main(argv=None) -> int:
     p_bs.add_argument("--active-threshold", type=int, default=5,
                       help="成员数 ≥ 此值注册为 ACTIVE，否则 CANDIDATE（默认 5）")
 
+    p_ig = sub.add_parser("ingest", help="日增量入典：三分流指派 + 局部重算 + 新簇建册")
+    p_ig.add_argument("--instruction-cache", required=True,
+                      help="global_instruction_cache.jsonl（含全部提取产物与 embedding）")
+    p_ig.add_argument("--data-dir", default="intent_registry_data",
+                      help="注册表数据目录（bootstrap 产物目录）")
+
     args = parser.parse_args(argv)
     if args.command == "bootstrap":
         summary = bootstrap_from_caches(
@@ -40,6 +47,13 @@ def main(argv=None) -> int:
             output_dir=args.output_dir,
             fingerprint=args.fingerprint,
             active_threshold=args.active_threshold,
+        )
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "ingest":
+        summary = run_ingest(
+            instruction_cache_path=args.instruction_cache,
+            data_dir=args.data_dir,
         )
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
