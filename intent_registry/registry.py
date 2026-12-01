@@ -26,9 +26,12 @@ class RegistryEntry:
     intent_id: str                          # I-000167，稳定不复用
     canonical_name: str                     # 冻结的规范名
     card: t.Dict[str, str] = field(default_factory=dict)   # {scope, exclusions}
-    centroid: t.List[float] = field(default_factory=list)  # 归一化质心
+    centroid: t.List[float] = field(default_factory=list)  # composite 归一化质心（指派主度量）
+    target_centroid: t.List[float] = field(default_factory=list)   # target 路质心（指派门控）
+    action_centroid: t.List[float] = field(default_factory=list)   # action 路质心（指派门控）
     centroid_version: int = 0
     member_count: int = 0
+    compound_count: int = 0                 # 复合成员计数（D5 复合防线的意图级判据）
     status: str = "ACTIVE"                  # ACTIVE | CANDIDATE | MERGED | RETIRED
     provisional_name: t.Optional[str] = None
     category: str = ""                      # 冗余存储便于检索（桶维度）

@@ -102,7 +102,12 @@ def bootstrap_from_caches(
             canonical_name=canonical,
             card={"scope": g["scope"], "exclusions": g["exclusions"]},
             centroid=normalized_centroid([it.get("intent_embedding") for it in items]),
+            # 分字段质心（P2-S2）：指派门控的判据——旧缓存条目缺分字段
+            # 向量时质心为空，该意图在指派灰度带内按"证据不足"处理
+            target_centroid=normalized_centroid([it.get("target_embedding") for it in items]),
+            action_centroid=normalized_centroid([it.get("action_embedding") for it in items]),
             member_count=len(items),
+            compound_count=sum(1 for it in items if it.get("is_compound")),
             status="ACTIVE" if len(items) >= active_threshold else "CANDIDATE",
             provisional_name=canonical if is_provisional else None,
             category=category,

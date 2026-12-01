@@ -162,6 +162,16 @@ class BootstrapFixture(unittest.TestCase):
         norm = math.sqrt(sum(v * v for v in entry.centroid))
         self.assertAlmostEqual(norm, 1.0, places=5)
 
+    def test_field_centroids_and_compound_count(self):
+        """P2-S2：分字段质心落盘（指派门控判据）+ 复合成员计数"""
+        entry = self.by_name["执行签到任务"]
+        t_norm = math.sqrt(sum(v * v for v in entry.target_centroid))
+        a_norm = math.sqrt(sum(v * v for v in entry.action_centroid))
+        self.assertAlmostEqual(t_norm, 1.0, places=5)
+        self.assertAlmostEqual(a_norm, 1.0, places=5)
+        # fixture 全部非复合
+        self.assertEqual(entry.compound_count, 0)
+
     def test_bootstrap_deterministic(self):
         """同输入重跑建册，结果逐字节一致（D1 命名冻结的可验证前提）"""
         with tempfile.TemporaryDirectory() as td:
