@@ -142,6 +142,11 @@ class OODPipeline:
         verdict_analyzer=None,
         environment: Optional[Dict[str, Any]] = None,
         safety_context: Optional[Dict[str, Any]] = None,
+        # ---- 调试开关（与真实环境 debug 脚本对齐） ----
+        skip_dispatch: bool = False,
+        reset_intent_dirs: bool = False,
+        max_intents: int = 0,
+        min_candidates: int = 1,
     ):
         if not str(output_dir).strip():
             raise OODPipelineError("output_dir 不能为空")
@@ -149,6 +154,10 @@ class OODPipeline:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.triage_dir = self.output_dir / _TRIAGE_DIR
         self.recovery_root = self.output_dir / _RECOVERY_DIR
+        self.skip_dispatch = skip_dispatch
+        self.reset_intent_dirs = reset_intent_dirs
+        self.max_intents = max_intents
+        self.min_candidates = min_candidates
 
         # LLM 客户端：注入优先；否则按 api_key/base_url/model 自动装配。
         self._owns_chat_llm = chat_llm is None
@@ -230,19 +239,42 @@ class OODPipeline:
         total_intent_count = len(summary.get("intents", []))
 
         # -------- 第二段：批跑价值判断（逐意图复用） --------
-        await self._run_batch_value()
+        batch_value_summary = await self._run_batch_value()
 
         # -------- 第三段：逐意图编排（串行 + 失败隔离） --------
+        # 与真实环境 debug 脚本一致的排序：EXPLORABLE 意图按候选数降序
+        # （信息量最大的优先），max_intents>0 时只取前 N 个。
+        explorable_dirs = [
+            intent_dir for intent_dir in self._iter_intent_dirs(summary)
+            if self._triage_status(intent_dir.name, summary) == "EXPLORABLE"
+            and self._candidate_count(intent_dir) >= self.min_candidates
+        ]
+        explorable_dirs.sort(
+            key=lambda path: (-self._candidate_count(path), path.name)
+        )
+        if self.max_intents > 0:
+            explorable_dirs = explorable_dirs[:self.max_intents]
+        excluded_dirs = [
+            path for path in self._iter_intent_dirs(summary)
+            if path not in explorable_dirs
+        ]
+
         outcomes: List[IntentOutcome] = []
         for intent_dir in self._iter_intent_dirs(summary):
             intent_id = intent_dir.name
             triage_status = self._triage_status(intent_id, summary)
-            if triage_status != "EXPLORABLE":
-                # 分诊已终止的意图不进入后续阶段。
+            if intent_dir not in explorable_dirs:
+                # 分诊终止 / 候选不足 / 超出本轮 max_intents 的意图不进入编排。
+                reason = (
+                    f"超出本轮 max_intents={self.max_intents}，下轮继续"
+                    if intent_dir in excluded_dirs and triage_status == "EXPLORABLE"
+                    else ""
+                )
                 outcomes.append(IntentOutcome(
                     intent_id=intent_id,
                     triage_status=triage_status,
                     status="SKIPPED",
+                    error=reason,
                 ))
                 continue
             try:
@@ -283,23 +315,28 @@ class OODPipeline:
         except (OSError, json.JSONDecodeError) as error:
             raise OODPipelineError(f"分诊 summary.json 损坏，请清理后重跑: {error}")
 
-    async def _run_batch_value(self) -> None:
+    async def _run_batch_value(self) -> Dict[str, Any]:
         """第二段：逐意图批跑价值判断，已有 batch_value.json 的意图跳过。
 
-        OODBatchValuePipeline 不支持单意图粒度的产物复用，因此按意图目录
-        分组调用——全部已有产物时跳过整个调用（不建客户端不花一分钱）。
+        与真实环境 debug 脚本一致：按候选数降序评估（信息量大的优先），
+        尊重 max_intents/min_candidates；每次运行后把逐意图汇总落盘
+        ``batch_value_summary.json``（部分跑时 ``.partial``）。
         """
-        pending = [
-            intent_dir for intent_dir in self._iter_intent_dirs(None)
-            if (intent_dir / "triage.json").is_file()
-            and json.loads(
-                (intent_dir / "triage.json").read_text(encoding="utf-8")
-            ).get("status") == "EXPLORABLE"
-            and not (intent_dir / "batch_value.json").is_file()
-        ]
-        if not pending:
-            return
-        # 只为缺产物的意图建临时分诊目录视图，避免重算已有意图。
+        pending = []
+        for intent_dir in self._iter_intent_dirs(None):
+            triage_path = intent_dir / "triage.json"
+            if not triage_path.is_file():
+                continue
+            triage = json.loads(triage_path.read_text(encoding="utf-8"))
+            if triage.get("status") != "EXPLORABLE":
+                continue
+            if (intent_dir / "batch_value.json").is_file():
+                continue  # 已有产物，不重复调用 LLM
+            pending.append(intent_dir)
+        pending.sort(key=lambda path: (-self._candidate_count(path), path.name))
+        if self.max_intents > 0:
+            pending = pending[:self.max_intents]
+
         for intent_dir in pending:
             pipeline = OODBatchValuePipeline(
                 triage_dir=self._make_scoped_triage_dir(intent_dir),
@@ -309,6 +346,59 @@ class OODPipeline:
                 close_llm=False,
             )
             await pipeline.arun()
+
+        # 汇总所有已有 batch_value.json 的意图（含本轮与历史产物）。
+        summaries = []
+        decision_counts: Dict[str, int] = {}
+        for intent_dir in self._iter_intent_dirs(None):
+            value_path = intent_dir / "batch_value.json"
+            if not value_path.is_file():
+                continue
+            payload = json.loads(value_path.read_text(encoding="utf-8"))
+            decision = str(payload.get("decision", ""))
+            decision_counts[decision] = decision_counts.get(decision, 0) + 1
+            summaries.append({
+                "intent_id": payload.get("intent_id", intent_dir.name),
+                "intent_key": payload.get("intent_key", {}),
+                "decision": decision,
+                "llm_decision": payload.get("llm_decision"),
+                "confidence": payload.get("confidence"),
+                "candidate_count": payload.get("candidate_count"),
+                "unique_instruction_count": payload.get("unique_instruction_count"),
+                "planned_attempt_count": payload.get("planned_attempt_count"),
+                "rule_findings": payload.get("rule_findings", []),
+                "reason": payload.get("reason", ""),
+            })
+        summary = {
+            "schema_version": PIPELINE_SCHEMA_VERSION,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "triage_dir": str(self.triage_dir),
+            "partial": bool(self.max_intents > 0),
+            "evaluated_intent_count": len(summaries),
+            "decision_counts": dict(sorted(decision_counts.items())),
+            "baseline_config": self.baseline_config.to_dict(),
+            "value_config": self.batch_value_config.to_dict(),
+            "runner_status": "PROTOCOL_ONLY",
+            "intents": summaries,
+        }
+        summary_name = (
+            "batch_value_summary.partial.json"
+            if self.max_intents > 0 else "batch_value_summary.json"
+        )
+        atomic_write_json(self.triage_dir / summary_name, summary)
+        return summary
+
+    @staticmethod
+    def _candidate_count(intent_dir: Path) -> int:
+        """读 triage.json 的 exploration_candidate_count，缺失按 0。"""
+        triage_path = intent_dir / "triage.json"
+        if not triage_path.is_file():
+            return 0
+        try:
+            triage = json.loads(triage_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return 0
+        return int(triage.get("exploration_candidate_count", 0) or 0)
 
     def _make_scoped_triage_dir(self, intent_dir: Path) -> Path:
         """构造单意图视图：batch_pipeline 期望 triage_dir/intents/<id>/ 布局。
@@ -320,6 +410,12 @@ class OODPipeline:
         return intent_dir.parent
 
     async def _run_single_intent(self, intent_dir: Path) -> IntentRunReport:
+        recovery_dir = self.recovery_root / intent_dir.name
+        if self.reset_intent_dirs and recovery_dir.exists():
+            # 与 debug 脚本 RESET 一致：整目录删除后从零重跑（会重跑真机）。
+            import shutil
+
+            shutil.rmtree(recovery_dir)
         orchestrator = OODIntentOrchestrator(
             intent_dir=intent_dir,
             recovery_dir=self.recovery_root / intent_dir.name,
@@ -347,6 +443,7 @@ class OODPipeline:
             safety_context=self.safety_context,
             max_agent_rounds=self.max_agent_rounds,
             max_stalled_rounds=self.max_stalled_rounds,
+            skip_dispatch=self.skip_dispatch,
         )
         return await orchestrator.arun_intent()
 

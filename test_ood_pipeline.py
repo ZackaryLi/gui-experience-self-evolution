@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from plan_generation_ood import OODPipeline
+from plan_generation_ood import OODPipeline, content_hash
 from plan_generation_ood.ood_pipeline import OODPipelineError
 from plan_generation_ood.storage import atomic_write_json
 from test_intent_orchestrator import (
@@ -435,6 +435,154 @@ class SceneExclusionTest(unittest.IsolatedAsyncioTestCase):
             report = await pipeline.arun(input_file)
             self.assertEqual(report.outcomes[0].triage_status, "SCENE_EXCLUDED")
             self.assertEqual(report.outcomes[0].status, "SKIPPED")
+
+
+class DebugScriptParityTest(unittest.IsolatedAsyncioTestCase):
+    """与真实环境 debug 脚本对齐的行为：健康检查降级、单条失败隔离、
+    skip_dispatch、max_intents 限额。"""
+
+    async def test_health_check_failure_skips_dispatch_and_reuses_existing(self):
+        """Runner 健康检查失败：不下发、不崩溃，已落盘结果照常进入 Phase B。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            intent_dir = make_intent_dir(root)
+            # 产物写入管线真实使用的 recovery 目录。
+            recovery = root / "ood_run" / "recovery" / intent_dir.name
+            recovery.mkdir(parents=True)
+            from test_baseline_analysis import make_results as make_baseline_results
+
+            from plan_generation_ood import AttemptStatus, BaselinePlanner, LoadedTrajectory as LT
+
+            records = [LT(
+                record=CANDIDATE_RECORD,
+                content_hash=content_hash(CANDIDATE_RECORD),
+                line_number=1,
+            )]
+            plan = BaselinePlanner()._load_and_validate(
+                intent_dir / "baseline_plan.json", KEY, records
+            )
+            for item in make_baseline_results(plan, [AttemptStatus.FAILED] * plan.total_attempts):
+                from plan_generation_ood.storage import append_jsonl
+
+                append_jsonl(recovery / "baseline_results.jsonl", item.to_dict())
+
+            class UnhealthyRunner(FakeDeviceRunner):
+                async def health_check(self):
+                    from plan_generation_ood import RunnerHealth
+
+                    return RunnerHealth(ok=False, devices=[], message="设备掉线")
+
+            sdk = build_agent_llm()
+            unhealthy = UnhealthyRunner()
+            pipeline = OODPipeline(
+                output_dir=root / "ood_run",
+                model="test-model",
+                chat_llm=FakeChatLLM(),
+                agent_llm=sdk,
+                runner=unhealthy,
+                execution_authorized=True,
+            )
+            # 直接走意图目录（分诊产物已由 make_intent_dir 建好）。
+            report = await pipeline._run_single_intent(intent_dir)
+            # 健康检查失败：基线不下发（无 baseline-* 请求），Phase B 照常消费已落盘结果。
+            baseline_requests = [
+                request for request in unhealthy.requests
+                if request.run_id.startswith("baseline-")
+            ]
+            self.assertEqual(baseline_requests, [])
+            # Phase B 依赖的产物照常生成。
+            recovery_dir = root / "ood_run" / "recovery" / intent_dir.name
+            self.assertTrue((recovery_dir / "diagnosis.json").is_file())
+
+    async def test_skip_dispatch_uses_only_persisted_results(self):
+        """skip_dispatch=True：不下发真机，仅消费已落盘基线结果。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            intent_dir = make_intent_dir(root)
+            from plan_generation_ood import AttemptStatus, BaselinePlanner, LoadedTrajectory as LT
+            from plan_generation_ood.storage import append_jsonl
+            from test_baseline_analysis import make_results as make_baseline_results
+
+            records = [LT(
+                record=CANDIDATE_RECORD,
+                content_hash=content_hash(CANDIDATE_RECORD),
+                line_number=1,
+            )]
+            plan = BaselinePlanner()._load_and_validate(
+                intent_dir / "baseline_plan.json", KEY, records
+            )
+            recovery = root / "ood_run" / "recovery" / intent_dir.name
+            recovery.mkdir(parents=True, exist_ok=True)
+            for item in make_baseline_results(plan, [AttemptStatus.FAILED] * plan.total_attempts):
+                append_jsonl(recovery / "baseline_results.jsonl", item.to_dict())
+
+            runner = FakeDeviceRunner()
+            pipeline = OODPipeline(
+                output_dir=root / "ood_run",
+                model="test-model",
+                chat_llm=FakeChatLLM(),
+                agent_llm=build_agent_llm(),
+                runner=runner,
+                execution_authorized=True,
+                skip_dispatch=True,
+            )
+            report = await pipeline._run_single_intent(intent_dir)
+            # 基线 attempt 未下发（runner 收到的请求都不是 baseline-*）。
+            baseline_requests = [
+                request for request in runner.requests
+                if request.run_id.startswith("baseline-")
+            ]
+            self.assertEqual(baseline_requests, [])
+            # Phase B 照常消费已落盘结果，Agent 探索实验仍正常下发。
+            self.assertTrue((recovery / "diagnosis.json").is_file())
+            experiment_requests = [
+                request for request in runner.requests
+                if not request.run_id.startswith("baseline-")
+            ]
+            self.assertEqual(len(experiment_requests), 1)
+
+    async def test_max_intents_limits_orchestration_batch(self):
+        """max_intents=1：两个意图只编排候选数最多的那一个，另一个标记 SKIPPED。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 两个不同意图（不同 intent_cluster_name），各一条候选。
+            records = [
+                dict(
+                    CANDIDATE_RECORD,
+                    sessionid=f"source-{index}",
+                    intent_cluster_name=name,
+                    instruction=f"指令-{index}",
+                    verdict={
+                        "completion_status": "failed",
+                        "task_completed": False,
+                        "primary_failure_parent_category": "D",
+                        "primary_failure_subcategory": "D1",
+                        "confidence": 0.9,
+                    },
+                    step1={"action": "打开页面"},
+                )
+                for index, name in enumerate(["意图甲", "意图乙"], start=1)
+            ]
+            input_file = make_input_file(root, records)
+            pipeline = OODPipeline(
+                output_dir=root / "ood_run",
+                model="test-model",
+                chat_llm=FakeChatLLM(),
+                agent_llm=build_agent_llm(),
+                runner=FakeDeviceRunner(),
+                execution_authorized=True,
+                max_intents=1,
+            )
+            report = await pipeline.arun(input_file)
+            self.assertEqual(report.total_intent_count, 2)
+            orchestrated = [o for o in report.outcomes if o.status == "OK"]
+            skipped = [o for o in report.outcomes if o.status == "SKIPPED"]
+            self.assertEqual(len(orchestrated) + len(skipped), 2)
+            # 只有一个意图进入了编排（另一个因限额被跳过）。
+            self.assertTrue(
+                any("max_intents" in (o.error or "") for o in report.outcomes),
+                "被限额跳过的意图应注明原因",
+            )
 
 
 class FailureIsolationTest(unittest.IsolatedAsyncioTestCase):

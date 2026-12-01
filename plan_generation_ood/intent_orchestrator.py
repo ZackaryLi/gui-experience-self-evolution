@@ -129,11 +129,13 @@ class OODIntentOrchestrator:
         tool_hooks: Optional[List[ToolHook]] = None,
         max_agent_rounds: int = 12,
         max_stalled_rounds: int = 2,
+        skip_dispatch: bool = False,
     ):
         if max_agent_rounds < 1:
             raise IntentOrchestratorError("max_agent_rounds 必须是正数")
         if max_stalled_rounds < 1:
             raise IntentOrchestratorError("max_stalled_rounds 必须是正数")
+        self.skip_dispatch = skip_dispatch
         self.intent_dir = Path(intent_dir)
         self.recovery_dir = Path(recovery_dir)
         self.recovery_dir.mkdir(parents=True, exist_ok=True)
@@ -206,6 +208,13 @@ class OODIntentOrchestrator:
                     f"基线尚有 {len(missing)} 个 attempt 未执行，且未配置 DeviceRunner，"
                     "保持 NOT_DISPATCHED"
                 )
+            elif missing and self.skip_dispatch:
+                # 调试开关：跳过下发，只读取已落盘的基线结果（与 debug 脚本一致）。
+                self._note(
+                    f"skip_dispatch=True：{len(missing)} 个 attempt 不下发，"
+                    "只使用已落盘结果"
+                )
+                runner_status = "SKIPPED"
             elif missing:
                 runner_status = "DISPATCHED"
                 dispatched = await self._dispatch_baseline(plan, key, missing)
@@ -288,6 +297,19 @@ class OODIntentOrchestrator:
         key: IntentKey,
         requests: List,
     ) -> List:
+        # 与真实环境验证过的行为一致：下发前先健康检查，失败降级不下发，
+        # 单条 attempt 异常不中断整批（落成 RUNNER_ERROR 继续后续 attempt）。
+        try:
+            health = await self.runner.health_check()
+        except Exception as error:
+            self._note(f"Runner 健康检查异常，基线不下发: {error}")
+            raise IntentOrchestratorError(f"Runner 健康检查异常: {error}")
+        if not health.ok:
+            self._note(
+                f"Runner 健康检查未通过（{health.message}），基线不下发；"
+                "已落盘的结果照常参与分析，缺失的 attempt 保持未执行"
+            )
+            return []
         adapter = RunnerAdapter()
         context = RunAttemptContext(
             app=key.app,
@@ -300,7 +322,18 @@ class OODIntentOrchestrator:
         )
         dispatched = []
         for request in requests:
-            result = await adapter.arun_attempt(self.runner, request, context)
+            try:
+                result = await adapter.arun_attempt(self.runner, request, context)
+            except Exception as error:
+                # 单条失败不中断整批：真实环境验证过的降级路径。
+                result = AttemptResult(
+                    request=request,
+                    status=AttemptStatus.RUNNER_ERROR,
+                    task_completed=None,
+                    trajectory={},
+                    environment={"adapter_error_type": type(error).__name__},
+                    error=f"{type(error).__name__}: {error}",
+                )
             append_jsonl(
                 self.recovery_dir / _BASELINE_RESULTS_FILE,
                 result.to_dict(),
