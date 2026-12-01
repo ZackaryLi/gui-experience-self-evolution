@@ -21,6 +21,21 @@ class DeterministicTriage:
         distribution = self._build_root_distribution(item.records)
         total = len(item.records)
 
+        # 场景筛选表最优先：category 不在业务范围内的意图直接排除，
+        # 后续所有阶段（价值判断/编排）都不会处理。
+        if self.config.is_category_excluded(item.key.category):
+            return self._result(
+                item,
+                TriageStatus.SCENE_EXCLUDED,
+                "CATEGORY_EXCLUDED_BY_SCENE_FILTER",
+                (
+                    f"意图 category『{item.key.category}』在场景筛选表"
+                    f"{list(self.config.excluded_categories)} 中，不进入恢复流程"
+                ),
+                distribution,
+                total,
+            )
+
         if item.issues:
             return self._result(
                 item,

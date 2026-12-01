@@ -124,6 +124,7 @@ from .intent_orchestrator import (
     IterationRecord,
     OODIntentOrchestrator,
 )
+from .ood_pipeline import IntentOutcome, OODPipeline, OODPipelineError, PipelineReport
 from .safety import DefaultPermissionPolicy, ExecutionPermissionPolicy, PermissionPolicy
 from .skills import SkillDocument, SkillLoadError, SkillLoader, SkillMetadata
 from .tools import (
@@ -291,6 +292,10 @@ __all__ += [
     "LocalRunnerConfigError",
     "OODExperimentConfig",
     "OODIntentOrchestrator",
+    "OODPipeline",
+    "OODPipelineError",
+    "IntentOutcome",
+    "PipelineReport",
     "RecoveryHarness",
     "RecoveryHarnessError",
     "RecoveryIterationResult",

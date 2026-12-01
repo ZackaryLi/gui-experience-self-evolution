@@ -61,12 +61,13 @@ _TERMINAL_STATES = {
     RecoveryState.MANUAL_REVIEW,
     RecoveryState.SUCCEEDED,
 }
-# 编排器可以继续驱动的中间状态。
-_ACTIVE_STATES = {
-    RecoveryState.BASELINE_PENDING,
-    RecoveryState.BASELINE_ANALYZED,
+# 固定前置链可合法停留的状态：EXPERIENCE_EXPLORING 进入探索循环，
+# 其余（如价值判断给出 NO_REPAIR_NEEDED 时停在 RECOVERY_VALUE_CHECKED，
+# 恢复运行时已到达的 VALIDATING）视为固定链终态出报告，不报错。
+_FIXED_CHAIN_FINAL_STATES = {
     RecoveryState.RECOVERY_VALUE_CHECKED,
     RecoveryState.EXPERIENCE_EXPLORING,
+    RecoveryState.VALIDATING,
 }
 
 
@@ -250,8 +251,20 @@ class OODIntentOrchestrator:
             budget=budget if snapshot is None else None,
         )
         snapshot = preparation.snapshot
-        if snapshot.state not in _ACTIVE_STATES:
-            # 固定链已把意图带到终态（NO_REPAIR_NEEDED / STOP_* / MANUAL_REVIEW）。
+        if snapshot.state is RecoveryState.EXPERIENCE_EXPLORING:
+            # 唯一允许进入探索循环的状态。
+            report = await self._run_exploration_loop(
+                key=key,
+                plan=plan,
+                preparation=preparation,
+                batch_decision=batch_decision,
+                runner_status=runner_status,
+                baseline_attempt_count=baseline_attempt_count,
+            )
+            return report
+        if snapshot.state in _FIXED_CHAIN_FINAL_STATES or snapshot.state in _TERMINAL_STATES:
+            # 固定链终态：NO_REPAIR_NEEDED（停在 RECOVERY_VALUE_CHECKED）、
+            # STOP_* / MANUAL_REVIEW，或 BASELINE_PENDING（无结果可分析）。
             return self._report(
                 key=key,
                 snapshot=snapshot,
@@ -261,21 +274,9 @@ class OODIntentOrchestrator:
                 runner_status=runner_status,
                 baseline_attempt_count=baseline_attempt_count,
             )
-        if snapshot.state is not RecoveryState.EXPERIENCE_EXPLORING:
-            raise IntentOrchestratorError(
-                f"固定前置链停在意外中间状态: {snapshot.state.value}"
-            )
-
-        # -------- Phase C：Agent 探索循环 --------
-        report = await self._run_exploration_loop(
-            key=key,
-            plan=plan,
-            preparation=preparation,
-            batch_decision=batch_decision,
-            runner_status=runner_status,
-            baseline_attempt_count=baseline_attempt_count,
+        raise IntentOrchestratorError(
+            f"固定前置链停在意外中间状态: {snapshot.state.value}"
         )
-        return report
 
     # ------------------------------------------------------------------
     # Phase A：基线下发

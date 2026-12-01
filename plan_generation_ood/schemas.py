@@ -28,6 +28,7 @@ class TriageStatus(str, Enum):
     NEEDS_CLARIFICATION = "NEEDS_CLARIFICATION"
     REWRITING = "REWRITING"
     MANUAL_REVIEW = "MANUAL_REVIEW"
+    SCENE_EXCLUDED = "SCENE_EXCLUDED"
 
 
 @dataclass(frozen=True)

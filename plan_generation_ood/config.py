@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -8,6 +8,9 @@ class OODTriageConfig:
     d_dominant_ratio: float = 0.5
     instruction_issue_ratio: float = 0.5
     majority_ratio: float = 0.5
+    # 场景筛选表：category 落在此列表内的意图直接标记 SCENE_EXCLUDED，
+    # 后续所有阶段（价值判断/编排）跳过。默认排除路由阶段的两个无效桶。
+    excluded_categories: Tuple[str, ...] = ("无效指令", "待分类")
 
     def __post_init__(self):
         for name in (
@@ -19,6 +22,18 @@ class OODTriageConfig:
             value = getattr(self, name)
             if not 0.0 < value < 1.0:
                 raise ValueError(f"{name} 必须在 0 和 1 之间，实际为 {value}")
+        if not isinstance(self.excluded_categories, tuple):
+            raise ValueError("excluded_categories 必须是字符串元组")
+        if any(
+            not isinstance(item, str) or not item.strip()
+            for item in self.excluded_categories
+        ):
+            raise ValueError("excluded_categories 不能包含空字符串")
+
+    def is_category_excluded(self, category: str) -> bool:
+        """判断 category 是否被场景筛选表排除（首尾空白忽略）。"""
+        normalized = (category or "").strip()
+        return normalized in self.excluded_categories
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -27,6 +42,7 @@ class OODTriageConfig:
             "d_comparison": ">",
             "instruction_issue_ratio": self.instruction_issue_ratio,
             "majority_ratio": self.majority_ratio,
+            "excluded_categories": list(self.excluded_categories),
         }
 
 
