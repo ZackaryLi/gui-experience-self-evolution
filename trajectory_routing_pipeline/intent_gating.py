@@ -179,7 +179,10 @@ def merge_gated_clusters(
     valid_mask = labels != -1
     unique_ids = sorted(set(labels[valid_mask].tolist()))
     if len(unique_ids) < 2:
-        return labels, []
+        # 单簇/空簇桶早退：同样返回三元组（pair_bands 为空），
+        # 与函数末尾的返回签名保持一致——曾因漏改此分支导致真机
+        # "not enough values to unpack (expected 3, got 2)"
+        return labels, [], {}
 
     # 簇成员矩阵索引
     members: t.Dict[int, t.List[int]] = {cid: np.where(labels == cid)[0].tolist() for cid in unique_ids}

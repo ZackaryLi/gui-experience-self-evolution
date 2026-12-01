@@ -189,6 +189,26 @@ class TestMergeGatedClusters(unittest.TestCase):
         self.assertEqual(BandedGatingConfig().s_high, 0.95)
         self.assertEqual(BandedGatingConfig().s_low, 0.80)
 
+    def test_single_cluster_bucket_returns_three_tuple(self):
+        """回归：桶内只有 1 个簇时也必须返回三元组——早退分支曾漏改返回
+        两元组，真机 980 桶中单簇桶必现 not enough values to unpack"""
+        comp = np.stack([_unit_vec(0.0), _unit_vec(0.01)])  # 全部一簇
+        labels = np.array([0, 0])
+        new_labels, decisions, pair_bands = merge_gated_clusters(
+            self.config, labels, comp, comp, comp)
+        self.assertEqual(new_labels.tolist(), [0, 0])
+        self.assertEqual(decisions, [])
+        self.assertEqual(pair_bands, {})
+
+    def test_all_noise_bucket_returns_three_tuple(self):
+        """全噪声桶（labels 全 -1）同样返回三元组"""
+        comp = np.stack([_unit_vec(0.0)])
+        labels = np.array([-1])
+        new_labels, decisions, pair_bands = merge_gated_clusters(
+            self.config, labels, comp, comp, comp)
+        self.assertEqual(new_labels.tolist(), [-1])
+        self.assertEqual(pair_bands, {})
+
     def test_pair_bands_records_blocked_verdicts(self):
         """gated_block 的对也必须出现在 pair_bands——供下游候选生成跳过冗余裁决"""
         comp = np.stack([_unit_vec(0.0), _unit_vec(0.1), _unit_vec(0.5), _unit_vec(0.6)])
