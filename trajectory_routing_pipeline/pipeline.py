@@ -1146,8 +1146,13 @@ class TrajectoryRoutingPipeline:
                         "exclusions": card["exclusions"],
                     }
                 else:
-                    # 回退：按纯文本名称清洗（兼容 LLM 未按 JSON 输出的场景）
-                    clean_name = res.strip().replace('"', '').replace("'", "").splitlines()[0].strip()
+                    # 回退：按纯文本名称清洗（兼容 LLM 未按 JSON 输出的场景）。
+                    # 【紧急修复】LLM 偶发返回只剩引号/空白的退化响应——strip+引号
+                    # 清洗后成为空字符串，空串的 splitlines() 返回空列表，[0] 直接
+                    # IndexError 导致整个 run 崩溃（真机 2024 个命名任务中一例即触发）。
+                    # 修复：先安全取首行再判空，退化响应回退占位名"类别 {c_id}"
+                    cleaned_lines = res.strip().replace('"', '').replace("'", "").splitlines()
+                    clean_name = cleaned_lines[0].strip() if cleaned_lines else ""
                     summary_dict[scenario][app][c_id] = clean_name if clean_name else f"类别 {c_id}"
 
         self._set_wall_time("stage1_2_cluster_llm_naming", time.perf_counter() - t_naming_start)
