@@ -29,8 +29,6 @@ from .llm import extract_json, LLMAgent
 from .instruction_pattern_recognition import (
     build_intent_summary_prompt,
     build_batch_scenario_classify_prompt, build_batch_intent_recognition_prompt,
-    build_cluster_merge_verdict_prompt,
-    build_batch_cluster_merge_verdict_prompt,
     parse_task_card_response
 )
 from .verdict import build_trajectory_text, build_batch_verdict_prompt, resolve_task_completed, get_sorted_steps
@@ -972,9 +970,9 @@ class TrajectoryRoutingPipeline:
         cluster_meta = []
         gate_config = getattr(self, "gating_config", None) or BandedGatingConfig()
         gate_monitor_total = {}
-        # 门控结论注册表（治疗 1）：(场景, app, 新簇X, 新簇Y) -> 跨簇原簇对的 band 集合。
-        # 供第 5 步 LLM 裁决候选生成消费——gated_block（分字段证据已判"不合"）
-        # 的簇对不再重复送 LLM；compound_deferred / gated_error 仍需 LLM
+        # 门控结论注册表：(场景, app, 新簇X, 新簇Y) -> 跨簇原簇对的 band 集合。
+        # 【2026-12 决策】LLM 簇对裁决已退役（原消费者已删），注册表现仅作
+        # 聚类过程可观测用途（调试/统计各 band 分布时可直接读取），保留维护
         gate_band_registry: t.Dict[tuple, set] = {}
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as thread_pool:
@@ -1157,264 +1155,18 @@ class TrajectoryRoutingPipeline:
 
         self._set_wall_time("stage1_2_cluster_llm_naming", time.perf_counter() - t_naming_start)
 
-        # 5. LLM 簇合并裁决（方案 3.4，替换旧的"簇名 embedding 相似度 ≥0.85 一刀切合并"）
-        # 旧机制两层致命：① 在"摘要的摘要"（簇名）上做合并判定，名字相似 ≠ 任务相同；
-        # ② 合并不可逆且被缓存固化。新机制给 LLM 看两簇各自采样的原始 instruction，
-        # 判定口径直接对齐下游"一簇一条经验"：能否用同一条固定执行方案完成。
-        t_merge_start = time.perf_counter()
-        global_cluster_id_map = defaultdict(lambda: defaultdict(dict))
-
-        # 5.1 裁决缓存：跨运行复用已裁决的簇对结论（幂等键 = 簇成员指令指纹）
-        verdict_cache_path = self.save_path / "cluster_merge_verdicts.jsonl"
-        verdict_cache: t.Dict[str, dict] = {}
-        if verdict_cache_path.exists():
-            try:
-                with open(verdict_cache_path, "r", encoding="utf-8") as f_vc:
-                    for line in f_vc:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            obj = json.loads(line)
-                            if obj.get("verdict_key") and isinstance(obj.get("can_merge"), bool):
-                                verdict_cache[obj["verdict_key"]] = obj
-                        except json.JSONDecodeError:
-                            continue
-                if verdict_cache:
-                    self.log(f"✅ 载入历史簇合并裁决缓存: {len(verdict_cache)} 条")
-            except Exception as e:
-                self.log(f"[簇合并裁决缓存加载异常] {e}")
-
-        # 5.2 构建候选簇对（治疗 1+3 优化）：
-        # ① 候选带收窄为 [0.75, 0.82]——与门控灰度带 [0.80, 0.95] 仅在 0.80-0.82
-        #    轻微搭接，0.82 以上完全交给门控裁决，LLM 只审门控够不着的真空带；
-        # ② 消费门控结论：gate_band_registry 中带 gated_block 的簇对（门控已用
-        #    target/action 分字段证据判"不合"）不再重复送 LLM 复核——此前候选带
-        #    [0.75, 0.88] 与门控带大面积重叠，gated_block 对被两级机制重复审判，
-        #    是裁决量爆炸的主因；compound_deferred / gated_error（门控无法判）
-        #    仍送 LLM；
-        # ③ 例外（方案 B）：复合-非复合混合簇对不受候选带限制必进裁决
-        candidate_band_low, candidate_band_high = 0.75, 0.82
-        merge_verdict_tasks = []
-        compound_pair_count = 0
-        gate_skipped_count = 0
-        for scenario, apps in grouped_data.items():
-            for app, items in apps.items():
-                cluster_groups = defaultdict(list)
-                for it in items:
-                    c_id = it['item'].get('cluster_label', -1)
-                    if c_id != -1 and it['success']:
-                        cluster_groups[c_id].append(it)
-
-                c_ids = sorted(cluster_groups.keys())
-                for cid in c_ids:
-                    global_cluster_id_map[scenario][app][cid] = cid
-                if len(c_ids) < 2:
-                    continue
-
-                # 簇中心向量（基于 global_X 归一化主度量）
-                def _center_of(cid):
-                    idxs = [it['global_index'] for it in cluster_groups[cid]]
-                    c = global_X[idxs].mean(axis=0)
-                    n = np.linalg.norm(c)
-                    return c / n if n > 0 else c
-
-                centers = {cid: _center_of(cid) for cid in c_ids}
-                # 簇级复合性（与 intent_gating 同口径：任一成员复合即整簇从严）
-                compound_by_cid = {
-                    cid: any(bool(it['item'].get('is_compound')) for it in members)
-                    for cid, members in cluster_groups.items()
-                }
-                for x in range(len(c_ids)):
-                    for y in range(x + 1, len(c_ids)):
-                        ca, cb = centers[c_ids[x]], centers[c_ids[y]]
-                        denom = float(np.linalg.norm(ca) * np.linalg.norm(cb))
-                        sim = float(np.dot(ca, cb) / denom) if denom > 0 else 0.0
-                        is_compound_pair = (compound_by_cid[c_ids[x]] != compound_by_cid[c_ids[y]])
-                        pair = (scenario, app, c_ids[x], c_ids[y],
-                                cluster_groups[c_ids[x]], cluster_groups[c_ids[y]], sim)
-                        if is_compound_pair:
-                            # 复合混合对：不受候选带限制，必进 LLM 裁决
-                            compound_pair_count += 1
-                            merge_verdict_tasks.append(pair)
-                            continue
-
-                        # 治疗 1：查门控结论注册表。gated_block = 门控已用分字段
-                        # 证据判"不合"，保持分裂、不再送 LLM；compound_deferred /
-                        # gated_error = 门控无法判，必送 LLM
-                        bands = gate_band_registry.get(
-                            (scenario, app, min(c_ids[x], c_ids[y]), max(c_ids[x], c_ids[y]))
-                        )
-                        if bands:
-                            if "gated_block" in bands:
-                                gate_skipped_count += 1
-                                continue
-                            if "compound_deferred" in bands or "gated_error" in bands:
-                                merge_verdict_tasks.append(pair)
-                                continue
-
-                        if candidate_band_low <= sim <= candidate_band_high:
-                            merge_verdict_tasks.append(pair)
-
-        self.log(f"共 {len(merge_verdict_tasks)} 个候选簇对进入 LLM 合并裁决"
-                 f"（候选带 [{candidate_band_low}, {candidate_band_high}]，"
-                 f"复合混合对 {compound_pair_count} 个，"
-                 f"门控已拦截免送 {gate_skipped_count} 对）")
-
-        # 5.3 批量裁决（治疗 2：一次 LLM 调用判多对簇；缓存命中先分流；
-        # 失败批次重试一次，仍失败的对保持分裂、下次运行重试——宁分不合）
-        merge_failed_keys = []
-        verdict_records = []
-        verdict_batch_size = 6
-
-        def _pair_fingerprint(cluster_a_items, cluster_b_items) -> str:
-            """幂等键：两簇成员指令的 MD5（排序去重后拼接），簇成员不变则结论可复用"""
-            texts_a = sorted({it['item'].get('instruction', '') for it in cluster_a_items})
-            texts_b = sorted({it['item'].get('instruction', '') for it in cluster_b_items})
-            combined = "|".join(texts_a) + "##" + "|".join(texts_b)
-            return hashlib.md5(combined.encode('utf-8')).hexdigest()
-
-        def _sample_instructions(cluster_items, k=8) -> t.List[str]:
-            """采样最多 k 条非空原始指令作为裁决输入"""
-            texts = [it['item'].get('instruction', '') for it in cluster_items
-                     if it['item'].get('instruction')]
-            if len(texts) <= k:
-                return texts
-            step = len(texts) / k
-            return [texts[min(len(texts) - 1, int(i * step))] for i in range(k)]
-
-        # 5.3.1 缓存命中分流：命中对直接复用结论，未命中对进入批量队列
-        results: t.List[tuple] = []  # (key, record|None, ok)
-        pending_pairs = []           # (pair_meta, fingerprint)
-        for pair in merge_verdict_tasks:
-            scenario, app, cid_a, cid_b, items_a, items_b, sim = pair
-            key = _pair_fingerprint(items_a, items_b)
-            if key in verdict_cache:
-                results.append((key, verdict_cache[key], True))
-            else:
-                pending_pairs.append((pair, key))
-
-        cache_hit_count = len(merge_verdict_tasks) - len(pending_pairs)
-
-        async def _run_verdict_batch(batch: t.List[tuple]) -> t.List[tuple]:
-            """一批簇对一次 LLM 调用；返回该批的 (key, record|None, ok) 列表"""
-            batch_inputs = []
-            for idx, (pair, key) in enumerate(batch):
-                scenario, app, cid_a, cid_b, items_a, items_b, sim = pair
-                batch_inputs.append({
-                    "id": f"pair_{idx}",
-                    "instructions_a": _sample_instructions(items_a),
-                    "instructions_b": _sample_instructions(items_b),
-                })
-            prompt = build_batch_cluster_merge_verdict_prompt(batch_inputs)
-            res = await self.llm.ainvoke(prompt, temperature=0.0, count_usage=self.count_usage)
-            if isinstance(res, tuple):
-                res, usage = res
-                self._add_usage("stage1_cluster_naming", usage)
-
-            # 基础设施失败重试一次；仍失败则整批返回失败（调用方保持分裂）
-            if res is None:
-                res = await self.llm.ainvoke(prompt, temperature=0.0, count_usage=self.count_usage)
-                if isinstance(res, tuple):
-                    res, usage = res
-                    self._add_usage("stage1_cluster_naming", usage)
-            if res is None:
-                return [(key, None, False) for _, key in batch]
-
-            parsed = extract_json(res)
-            if isinstance(parsed, dict):
-                parsed = [parsed] if parsed else []
-            verdict_by_id = {}
-            for item in parsed if isinstance(parsed, list) else []:
-                if isinstance(item, dict) and isinstance(item.get("can_merge"), bool):
-                    verdict_by_id[item.get("id")] = item
-
-            batch_results = []
-            for idx, (pair, key) in enumerate(batch):
-                scenario, app, cid_a, cid_b, items_a, items_b, sim = pair
-                item = verdict_by_id.get(f"pair_{idx}")
-                if item is None:
-                    batch_results.append((key, None, False))
-                    continue
-                record = {
-                    "verdict_key": key,
-                    "scenario": scenario, "app": app,
-                    "cluster_a": cid_a, "cluster_b": cid_b,
-                    "center_sim": round(sim, 6),
-                    "can_merge": item["can_merge"],
-                    "reason": str(item.get("reason", "")),
-                    "boundary_case": str(item.get("boundary_case", "")),
-                }
-                batch_results.append((key, record, True))
-            return batch_results
-
-        if pending_pairs:
-            batches = [pending_pairs[i: i + verdict_batch_size]
-                       for i in range(0, len(pending_pairs), verdict_batch_size)]
-            self.log(f"簇合并裁决：候选 {len(merge_verdict_tasks)} 对（缓存命中 {cache_hit_count}），"
-                     f"未命中 {len(pending_pairs)} 对分 {len(batches)} 批并发裁决"
-                     f"（每批 {verdict_batch_size} 对一次调用）")
-
-            with tqdm(total=len(pending_pairs), desc="簇合并 LLM 裁决", unit="pair") as pbar:
-                async def _tracked_batch(batch):
-                    batch_results = await _run_verdict_batch(batch)
-                    pbar.update(len(batch))
-                    return batch_results
-                batch_results_list = await asyncio.gather(*[_tracked_batch(b) for b in batches])
-            for batch_results in batch_results_list:
-                results.extend(batch_results)
-        elif merge_verdict_tasks:
-            self.log(f"簇合并裁决：候选 {len(merge_verdict_tasks)} 对全部缓存命中，零 LLM 调用")
-
-        # 5.4 应用裁决：union-find 合并 can_merge=true 的簇对（相似度降序贪心，
-        # 已合并 root 不重复参与），裁决记录追加落盘（幂等键去重，可审计可回滚）
-        root: t.Dict[tuple, tuple] = {}
-
-        def find(x: tuple) -> tuple:
-            while root[x] != x:
-                root[x] = root[root[x]]
-                x = root[x]
-            return x
-
-        all_cluster_keys = {(s, a, cid) for s, apps in grouped_data.items()
-                            for a, its in apps.items() for it in its
-                            for cid in [it['item'].get('cluster_label', -1)] if cid != -1}
-        for k in all_cluster_keys:
-            root[k] = k
-
-        new_cache_lines = []
-        for (key, record, ok) in results:
-            if not ok or record is None:
-                # 裁决失败（LLM/解析）：不缓存、不合并，下次运行重试
-                merge_failed_keys.append(key)
-                continue
-            verdict_records.append(record)
-            new_cache_lines.append(json.dumps(record, ensure_ascii=False) + "\n")
-            if record["can_merge"]:
-                ka = (record["scenario"], record["app"], record["cluster_a"])
-                kb = (record["scenario"], record["app"], record["cluster_b"])
-                ra, rb = find(ka), find(kb)
-                if ra != rb:
-                    root[rb] = ra
-
-        if new_cache_lines:
-            try:
-                with open(verdict_cache_path, "a", encoding="utf-8") as f_vc:
-                    f_vc.writelines(new_cache_lines)
-                    f_vc.flush()
-            except Exception as e:
-                self.log(f"[簇合并裁决缓存写入失败] {e}")
-
-        # 展平 union-find → 场景/app/cid 的映射表（供第 6 步回写）
-        for k in all_cluster_keys:
-            r = find(k)
-            if r != k:
-                global_cluster_id_map[k[0]][k[1]][k[2]] = r[2]
-
-        merged_count = sum(1 for k in all_cluster_keys if find(k) != k)
-        self.log(f"簇合并裁决完成：裁决 {len(verdict_records)} 对 / 合并 {merged_count} 个簇成员 / "
-                 f"失败待重试 {len(merge_failed_keys)} 对（保持分裂）")
-
+        # 5.【已退役】LLM 簇合并裁决——合并决策 100% 由门控承担（2026-12 决策）
+        # 退役原因：真机 50k 指令下过分割簇数暴涨，候选带簇对达 57 万、预估
+        # 160 小时，全量摊牌模式下任何 LLM 裁决量都被 O(k²) 基数放大到不可行。
+        # 处置决策（后果已知并接受，全部落在"错分"侧，不产生有害经验）：
+        # - compound_deferred（复合-非复合混合对）：保持分裂——复合任务本就是
+        #   A3 类异常指令，碎片化是其正确归宿，由升级版 P3 低频复审收编；
+        # - gated_error（分字段证据不足对）：保持分裂，接受碎片；
+        # - 候选带 [0.75, 0.82] 内真同任务对：保持分裂，接受簇数上升 10-30%
+        #   与下游经验少量重复；
+        # - cluster_merge_verdicts.jsonl 裁决缓存就此停用（保留文件不删除）。
+        # 注意：删除后与删除前的产物口径不同（cluster_label 结构变化），
+        # 同一输出目录需重建 global_intent_cache.jsonl，避免新旧混用。
         self._set_wall_time("stage1_2_synonym_cluster_merge", time.perf_counter() - t_merge_start)
 
         # 6. 将最终的 cluster_label 与 intent_cluster_name 回写到各个 item 中
