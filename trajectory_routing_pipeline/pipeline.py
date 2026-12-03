@@ -282,7 +282,7 @@ class TrajectoryRoutingPipeline:
                 "stage1_1_llm_and_embed_pipeline": 0.0,  # 增量指令 LLM提取 + Embedding + 落盘总耗时
                 "stage1_2_local_clustering_cpu": 0.0,  # 局部层次聚类 (线程池 CPU)
                 "stage1_2_cluster_llm_naming": 0.0,  # 聚类簇 LLM 命名总结
-                "stage1_2_synonym_cluster_merge": 0.0,  # 同义簇 Embedding 合并
+                "stage1_2_synonym_cluster_merge": 0.0,  # LLM 簇合并裁决（已退役，保留报告兼容字段）
                 "stage1_2_total_clustering": 0.0,  # Stage 1.2 聚类全流程总耗时
                 "stage2_0_preprocess_and_normalize": 0.0,  # 轨迹标准化、拒答过滤与挂载聚类标签
                 "stage2_1_plan_recall": 0.0,  # Plan Recall 经验召回判定
@@ -1167,7 +1167,6 @@ class TrajectoryRoutingPipeline:
         # - cluster_merge_verdicts.jsonl 裁决缓存就此停用（保留文件不删除）。
         # 注意：删除后与删除前的产物口径不同（cluster_label 结构变化），
         # 同一输出目录需重建 global_intent_cache.jsonl，避免新旧混用。
-        self._set_wall_time("stage1_2_synonym_cluster_merge", time.perf_counter() - t_merge_start)
 
         # 6. 将最终的 cluster_label 与 intent_cluster_name 回写到各个 item 中
         for scenario, apps in grouped_data.items():
@@ -1178,7 +1177,7 @@ class TrajectoryRoutingPipeline:
                     if old_c_id == -1:
                         item['intent_cluster_name'] = "未成簇意图/噪声"
                     else:
-                        new_c_id = global_cluster_id_map[scenario][app].get(old_c_id, old_c_id)
+                        new_c_id = old_c_id
                         item['cluster_label'] = int(new_c_id)
                         item['intent_cluster_name'] = summary_dict[scenario][app].get(new_c_id, f"类别 {new_c_id}")
                         # 任务卡元信息随簇标签回写（方案 3.5）：合并后的簇继承主簇的任务卡
