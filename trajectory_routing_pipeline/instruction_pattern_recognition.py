@@ -309,162 +309,115 @@ def build_batch_scenario_classify_prompt(user_commands: t.List[t.Dict[str, str]]
 
 def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]]) -> str:
     """
-    构建用于批量意图识别的 Prompt。
-    输入 user_commands 格式示例: [{"id": "001", "instruction": "..."}, {"id": "002", "instruction": "..."}]
+    构建批量意图识别 Prompt（精简无歧义版）。
+    输入示例: [{"id": "001", "instruction": "..."}]
     """
-    commands_str = ""
-    for item in user_commands:
-        commands_str += f"- [ID: {item['id']}] 指令: {item['instruction']}\n"
+    commands_json = json.dumps(user_commands, ensure_ascii=False, indent=2)
 
     prompt = f"""
-### 角色定义
-你是一个高级自然语言语义分析与意图对齐专家。你将接收到一批用户输入给智能手机 GUI Agent 系统的自然语言指令。你需要通过中间步骤的拆解，最终输出一个具备高内聚、低耦合特性的标准化核心意图。
+### 任务
+你是智能手机 GUI Agent 的意图标准化专家。请将输入的自然语言指令拆解为结构化意图，过滤口语、平台名、时间等噪音，保留清晰的业务语义。
 
-### 任务目标与提取规范
-你需要严格按照以下顺序进行信息提取和推理，过滤掉口语、平台名称、时间等噪音，保留最纯粹的任务语义：
-- Core Action（核心动作归一化）：
-提取用户的核心动作，并必须映射到最基础的标准动词（如：查询、搜索、点击、修改、删除、创建、发送、执行、开启、关闭、提取）。
-杜绝同义词发散（例如：将“更改/换一个”统一为“修改”，将“帮忙点一下”统一为“点击/执行”）。
+### 全局红线
+1. **业务可读性**：不看原指令，仅凭 `core_intent` 必须能明确“业务场景 + 业务对象 + 具体操作”。
+2. **黑名单禁用**：禁止使用空洞词（`指定任务/业务/操作/内容/信息/功能/页面`、`UI元素`、`交互元素`、`自动化任务`）；禁止用`执行/操作/点击/处理 + 名词`偷懒套壳（如禁输出`执行订单评价`、`执行打印任务`，应直接输出`评价订单`、`打印文档`）。
 
-- Specific Target（基于 GUI 交互路径的动态抽象法则）：
-在提取目标客体时，你需要想象一个智能体在手机上执行该任务的“点击路径与UI交互界面”，并遵循以下两条核心法则决定是否进行泛化抽象：
-【保留差异：当交互路径具有特异性时】
-如果操作不同的客体，需要进入不同的专属菜单、独立的设置页面或特定的业务模块（即执行路径不同），则必须保留最细粒度的具体客体名称。绝对不可向上抽象。
-(例如：“昵称”、“个人简介”、“系统音量”、“深色模式”必须原样保留，因为修改昵称和修改系统音量在手机上的点击路径完全不同。)
-【向上抽象：当交互路径具有同质性时】
-如果操作不同的客体，使用的是完全相同的 UI 组件和交互链路（例如都通过同一个搜索框输入、都通过同一个流媒体播放器播放、都通过同一个对话框发送），则必须将具体客体向上抽象为通用的业务大类，并将原有的具体词汇丢入 Attributes 中。
-(例如：无论是搜索“手机壳”还是“二手冰箱”，都是在同一个搜索框里打字，因此必须统一抽象为“指定商品/目标信息”；无论是给“张三”还是“李四”发消息，都是同一个动作界面，必须统一抽象为“指定联系人”。)
+### 字段规范（按顺序推理）
+1. **core_action**：归一化后的具体业务动词（如`搜索/查询/修改/删除/创建/发送/开启/关闭/购买/发布/保存/播放/浏览/评价/签到/答题/点赞/收藏/下载/打印/提交/切换`）。杜绝同义词发散（如“更改/换一个”→`修改`，“下单/点一杯”→`购买`）。
+2. **specific_target**：按 GUI 交互路径遵循“**抽实例，留品类**”原则：
+   - **必须抽象（具体实例 → 业务品类）**：将专有名词抽象为品类，原词移入 `attributes`。例：深睡重力眼罩→`商品`，生椰拿铁→`饮品`，张三→`联系人`，北京→`地点`，年度总结.pdf→`文档`。
+   - **禁止再抽象（抽象终点）**：业务品类（`商品/订单/攻略/笔记/视频/课程/题目/表单/快递/机票/优惠券/图片/文件/账单`）及专属页面/设置项（`昵称/个人简介/系统音量/深色模式/账号/收货地址/评论`）必须保留。
+3. **attributes**：收纳被抽象掉的具体实例词，以及所有筛选、修饰、约束条件，不得遗漏。
+4. **task_fingerprint**：按固定模板 `在{{业务功能页}}中{{core_action}}{{specific_target}}以{{目的}}` 生成一行短语。
+   - 不含具体 App 名；页面取必经功能页（如`电商搜索页`、`个人资料编辑页`），禁止泛称`App内`。
+5. **is_compound & sub_intents**：
+   - 仅当指令包含**两个及以上需顺序完成的独立子任务**时，`is_compound=true`，并在 `sub_intents` 中按执行顺序输出标准化子任务短语（允许重复，同样遵守全局红线）。
+   - 同一任务的多个参数/修饰词不算复合任务（`is_compound=false`，`sub_intents=[]`）。
+   - 复合任务的 `core_action`、`specific_target`、`core_intent` 均按**第一个子任务**汇总。
+6. **core_intent**：由 `core_action` + `specific_target` 拼接而成（若客体已包含该动词，如`每日签到`，直接去重合并）。严禁包含 `attributes` 中的实例、平台或修饰语。
 
-- Attributes（约束条件剥离）：
-将所有的修饰词、筛选条件（如：二手、价格排序、品牌官方）全部剥离到此数组中。
-
-- Task Fingerprint（任务指纹，交互路径显式化）：
-基于该任务在手机上的实际点击路径，按固定模板 `在{{页面/模块}}中{{操作}}{{客体}}以{{目的}}` 生成一行规范短语。
-目的：把"交互路径"从 embedding 的隐式推断变成显式文本——两个任务即使语义相似，只要进入的页面/模块不同，指纹就不同，从而帮助下游区分近邻任务。
-规则：
-1. 不提及具体 App 名称（App 由独立字段承载，指纹保持跨平台一致）；
-2. 页面/模块取执行该任务必经的界面（如"个人资料编辑页"、"电商搜索结果页"），而不是泛称"App内"；
-3. 操作用最基础的标准动词（与 Core Action 同口径），客体的抽象粒度遵循 Specific Target 的两条法则；
-4. 相同任务在不同平台或表述下的指纹必须完全一致（与 Core Intent 的排噪规则相同）。
-
-- Core Intent（标准化意图汇总）：
-基于提取的 Core Action 和 Specific Target 进行高度凝练的汇总。
-汇总规则：必须使用 [Core Action] + [抽象或具体的 Target] 拼接。
-排噪规则：绝对不能包含 Attributes 中的任何平台、时间或修饰语信息，确保相同任务在不同平台或时间的表述，汇总出的 Core Intent 完全一致。
-
-- Compound Detection（复合任务识别，防意图塌缩）：
-判断该指令是否包含**两个及以上需要顺序完成的子任务**（如"打卡后切账号再打卡"是复合任务；"打开淘宝签到"是单任务）。
-规则：
-1. **该拆就拆，别硬压**：复合指令必须标记 is_compound=true，并按执行顺序在 sub_intents 中列出每个子任务（子任务用与 Core Intent 同口径的标准化短语，顺序必须与指令中的执行顺序一致）；
-2. 仅仅是同一个任务的多个参数、多个修饰条件（如"点一杯大杯少冰的拿铁"）**不是**复合任务，is_compound=false；
-3. 子任务允许重复出现（如"签到→切账号→签到"中签到出现两次）；
-4. is_compound=false 时 sub_intents 必须为空数组。
-注意：复合任务的 Core Action / Core Intent 仍按**第一个子任务**汇总（保持与单任务条目的口径可比），复合性完全由 is_compound/sub_intents 承载——下游用这两个字段区分，而非靠猜。
+### 正反例对照
+| 原始指令 | ❌ 错误 | ✅ 正确 |
+| :--- | :--- | :--- |
+| 帮我把刚才那笔订单评价一下 | 执行订单评价 / 执行指定任务 | 评价订单 |
+| 在小红书搜一下去京都的旅游攻略 | 搜索指定信息 / 搜索指定内容 | 搜索旅游攻略 |
+| 把这张照片用AI修一下图 | 执行图片处理任务 / 执行AI修图 | AI修图 |
+| 打开易班把今天的课学完并答题 | 执行学习任务 / 执行指定业务学习 | 学习在线课程（复合含`完成课程答题`） |
+| 帮我把这份简历打印出来 | 执行打印任务 / 操作指定文件 | 打印文档 |
+| 给这个视频点个赞并收藏 | 执行视频互动 / 点击指定UI元素 | 点赞视频（复合含`收藏视频`） |
 
 ### 输出格式
-你必须严格输出合法的 JSON 数组 (Array)，包含输入时的 `id` 键值以便映射，不要输出任何解释性文本：
+仅输出合法的 JSON 数组，不要包含 Markdown 代码块或任何解释性文本：
 [
   {{
-    "id": "string (对应的输入ID)",
+    "id": "string",
     "core_action": "string",
     "specific_target": "string",
-    "attributes": ["string", "string"],
+    "attributes": ["string"],
     "task_fingerprint": "string",
-    "is_compound": true 或 false,
-    "sub_intents": ["string", ...],
+    "is_compound": true,
+    "sub_intents": ["string"],
     "core_intent": "string"
-  }},
-  ...
+  }}
 ]
 
-示例 (Few-Shot 边界界定)
+### Few-Shot 示例
 输入：
-[ID: ex_1] 指令: 在抖音中搜索“深睡重力眼罩”，按销量排序。
-[ID: ex_2] 指令: 帮我把个人简介修改为“热爱生活”。
-[ID: ex_3] 指令: 帮我把名字改成张三。
-[ID: ex_4] 指令: 去淘宝帮我点一下今天的签到。
-[ID: ex_5] 指令: 执行一下每日签到任务。
-[ID: ex_6] 指令: 打开淘宝App，进入成就中心，完成当前账号的今日打卡。打卡完成后，在淘宝中切换到另一个账号，再次进入成就中心完成今日打卡。打卡完成后再切换回原来的账号。
-[ID: ex_7] 指令: 点一杯瑞幸的生椰拿铁，大杯，少冰，不加糖，送到公司。
+[
+  {{"id": "ex_1", "instruction": "在抖音中搜索“深睡重力眼罩”，按销量排序。"}},
+  {{"id": "ex_2", "instruction": "帮我把个人简介修改为“热爱生活”。"}},
+  {{"id": "ex_3", "instruction": "点一杯瑞幸的生椰拿铁，大杯，少冰，不加糖，送到公司。"}},
+  {{"id": "ex_4", "instruction": "打开淘宝App，进入成就中心，完成当前账号的今日打卡。打卡完成后，切换到另一个账号，再次进入成就中心完成今日打卡，最后切回原账号。"}}
+]
 
 输出：
 [
-    {{
-        "id": "ex_1",
-        "core_action": "搜索",
-        "specific_target": "指定商品",
-        "attributes": ["按销量排序"],
-        "task_fingerprint": "在电商搜索结果页中搜索指定商品以浏览目标商品",
-        "is_compound": false,
-        "sub_intents": [],
-        "core_intent": "搜索指定商品"
-    }},
-    {{
-        "id": "ex_2",
-        "core_action": "修改",
-        "specific_target": "个人简介",
-        "attributes": ["热爱生活"],
-        "task_fingerprint": "在个人资料编辑页中修改个人简介以更新资料信息",
-        "is_compound": false,
-        "sub_intents": [],
-        "core_intent": "修改个人简介"
-    }},
-    {{
-        "id": "ex_3",
-        "core_action": "修改",
-        "specific_target": "昵称",
-        "attributes": ["张三"],
-        "task_fingerprint": "在个人资料编辑页中修改昵称以更新账号名称",
-        "is_compound": false,
-        "sub_intents": [],
-        "core_intent": "修改昵称"
-    }},
-    {{
-        "id": "ex_4",
-        "core_action": "执行",
-        "specific_target": "签到任务",
-        "attributes": ["每日签到"],
-        "task_fingerprint": "在会员福利页中执行签到任务以领取奖励",
-        "is_compound": false,
-        "sub_intents": [],
-        "core_intent": "执行签到任务"
-    }},
-    {{
-        "id": "ex_5",
-        "core_action": "执行",
-        "specific_target": "签到任务",
-        "attributes": ["每日签到"],
-        "task_fingerprint": "在会员福利页中执行签到任务以领取奖励",
-        "is_compound": false,
-        "sub_intents": [],
-        "core_intent": "执行签到任务"
-    }},
-    {{
-        "id": "ex_6",
-        "core_action": "执行",
-        "specific_target": "签到任务",
-        "attributes": ["今日打卡", "成就中心", "多账号切换"],
-        "task_fingerprint": "在成就中心页中循环执行签到任务以完成多账号打卡",
-        "is_compound": true,
-        "sub_intents": ["执行签到任务", "切换账号", "执行签到任务", "切换回原账号"],
-        "core_intent": "执行签到任务"
-    }},
-    {{
-        "id": "ex_7",
-        "core_action": "购买",
-        "specific_target": "指定饮品",
-        "attributes": ["生椰拿铁", "大杯", "少冰", "不加糖", "配送至公司"],
-        "task_fingerprint": "在外卖下单页中购买指定饮品以完成订单提交",
-        "is_compound": false,
-        "sub_intents": [],
-        "core_intent": "购买指定饮品"
-    }}
+  {{
+    "id": "ex_1",
+    "core_action": "搜索",
+    "specific_target": "商品",
+    "attributes": ["深睡重力眼罩", "按销量排序"],
+    "task_fingerprint": "在电商搜索页中搜索商品以筛选目标商品",
+    "is_compound": false,
+    "sub_intents": [],
+    "core_intent": "搜索商品"
+  }},
+  {{
+    "id": "ex_2",
+    "core_action": "修改",
+    "specific_target": "个人简介",
+    "attributes": ["热爱生活"],
+    "task_fingerprint": "在个人资料编辑页中修改个人简介以更新资料信息",
+    "is_compound": false,
+    "sub_intents": [],
+    "core_intent": "修改个人简介"
+  }},
+  {{
+    "id": "ex_3",
+    "core_action": "购买",
+    "specific_target": "饮品",
+    "attributes": ["生椰拿铁", "大杯", "少冰", "不加糖", "配送至公司"],
+    "task_fingerprint": "在外卖点单页中购买饮品以完成下单",
+    "is_compound": false,
+    "sub_intents": [],
+    "core_intent": "购买饮品"
+  }},
+  {{
+    "id": "ex_4",
+    "core_action": "签到",
+    "specific_target": "每日签到",
+    "attributes": ["成就中心", "多账号"],
+    "task_fingerprint": "在成就中心页中签到以获取多账号奖励",
+    "is_compound": true,
+    "sub_intents": ["每日签到", "切换账号", "每日签到", "切换账号"],
+    "core_intent": "每日签到"
+  }}
 ]
 
-### 待分析的批量输入指令
-{commands_str}
+### 待分析指令
+{commands_json}
 """
-    return prompt
+    return prompt.strip()
 
 
 def build_intent_summary_prompt(intents_str: str, instruction_samples: t.Optional[t.List[str]] = None):
@@ -490,19 +443,37 @@ def build_intent_summary_prompt(intents_str: str, instruction_samples: t.Optiona
 # 任务目标
 你的任务是：为这个聚类簇生成一张**任务卡**——一个标准名称、一句适用范围、一条排他边界。
 
+# 硬性否决规则（违反任何一条即为不合格命名）
+1. **禁用占位词**：name 中禁止出现以下词汇——"指定"、"相关"、"业务"、
+   "内容"、"功能"、"页面"、"操作"（除非输入样本本身就完全缺失对应信息，
+   无任何具体词汇可用）。这些词是无效占位符，出现即说明你没有找到真实的
+   业务对象，必须重新回到输入样本中寻找。
+2. **可判定标准**：读名者不看任何上下文，仅凭 name 就必须能回答两个问题——
+   "操作什么对象"、"完成什么业务"。答不出的名字（如"执行指定任务"、
+   "查询相关信息"）一律不合格，必须从输入样本中提取具体词汇重新命名。
+
 # 严格命名规范与 C9 防范（防过度泛化）
-1. **结构要求**：name 遵循 `[核心动词] + [关键特征修饰(可选)] + [核心客体/页面]` 的结构。
+1. **结构要求**：name 遵循 `[核心动词] + [业务域(必含)] + [核心客体/页面]` 的结构——业务域是任务的身份证，绝不可抽象掉。
 2. **保留特异性特征（核心法则/防 C9 过宽）**：
    - 绝不能过度向上抽象！如果输入样本中包含高度一致的特异性诉求（例如：“评价”、“规格参数”、“退款进度”、“更换头像”等），必须将这些特征词完整保留在命名中。
    - 禁止使用过于笼统、会混入其他不同操作路径的宽泛名称（如将“查退款进度”命名为“售后服务”，将“更换头像”命名为“管理账户”）。
 3. **排噪要求**：剥离具体的 App 名称（如淘宝、抖音、微信等）、时间状语（如今天、每日）、平台任务术语以及无意义的口语。
-4. **输出限制**：必须只输出一个合法 JSON 对象，不要 markdown 标记、不要解释文字。
+4. **自检要求**：输出前自查 name 是否包含具体业务对象，并在 self_check 中如实报告——self_check 为 false 的输出将被系统丢弃并降级处理。
+
+# 命名正反例（严格对齐硬性否决规则）
+- 输入样本为"完成易班每日学习任务/做一下易班的课程打卡"时：
+  ✗ 错误："执行指定任务"、"执行指定业务操作"（占位词+读不出业务）
+  ✓ 正确："执行易班学习打卡"
+- 输入样本为"查询我的订单到哪了/看看快递物流状态"时：
+  ✗ 错误："查询相关信息"、"查询指定内容"
+  ✓ 正确："查询订单物流状态"
 
 # 输出格式
 {{
-  "name": "标准化意图名称，4 到 14 个字，不含标点",
+  "name": "标准化意图名称，4 到 14 个字，不含标点，必须包含具体业务对象",
   "scope": "适用范围一句话：本簇任务共性操作路径的描述，不超过 30 字",
-  "exclusions": "排他边界：明确什么近邻任务不属于本簇（如'不含修改个性签名/头像，入口不同'），不超过 30 字"
+  "exclusions": "排他边界：明确什么近邻任务不属于本簇（如'不含修改个性签名/头像，入口不同'），不超过 30 字",
+  "self_check": true 或 false（name 是否包含具体业务对象、无禁用占位词）
 }}
 
 # 意图短语样本：
@@ -541,10 +512,14 @@ def parse_task_card_response(text: str) -> t.Optional[t.Dict[str, str]]:
             name = str(obj.get("name", "") or "").strip().replace('"', '').replace("'", "")
             if not name:
                 return None
+            # 层 C 自检字段：LLM 自报 name 是否含具体业务对象/无占位词。
+            # 缺失字段（旧输出兼容）视为 True——自检只否决，不凭空猜疑
+            self_check = obj.get("self_check")
             return {
                 "name": name,
                 "scope": str(obj.get("scope", "") or "").strip(),
                 "exclusions": str(obj.get("exclusions", "") or "").strip(),
+                "self_check": bool(self_check) if isinstance(self_check, bool) else True,
             }
     return None
 

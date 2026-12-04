@@ -1180,7 +1180,9 @@ class TrajectoryRoutingPipeline:
                         if (it['item'].get('instruction') or '').strip()
                     ))[:8]
                     prompt = build_intent_summary_prompt(intents_str, instruction_samples)
-                    task_args.append(((scenario, app, c_id), prompt))
+                    # 层 C：成员引用随任务入队——LLM 命名不合格时调用方需要
+                    # 成员字段走层 B 降级链
+                    task_args.append(((scenario, app, c_id), prompt, group_items))
 
         if task_args:
             self.log(f"共生成 {len(task_args)} 个多样本簇 LLM 命名任务，开始并发执行...")
@@ -1206,16 +1208,16 @@ class TrajectoryRoutingPipeline:
                 results = await asyncio.gather(*llm_tasks)
 
             # 任务卡解析（方案 3.5）：name/scope/exclusions 三字段；
-            # 解析失败回退旧行为（首行清洗为纯名称），保证命名环节不因
-            # 新输出格式而让簇名缺失
-            for meta, res in zip([t[0] for t in task_args], results):
+            # 层 C 否决：self_check=false 或 name 含强占位词（LLM 自检失灵的
+            # 双保险）→ 走层 B 降级链重取名；解析失败回退旧行为（首行清洗）
+            for meta, res, group_items in zip([t[0] for t in task_args], results, [t[2] for t in task_args]):
                 scenario, app, c_id = meta
                 if isinstance(res, Exception) or not res or not isinstance(res, str):
                     summary_dict[scenario][app][c_id] = f"类别 {c_id}"
                     continue
 
                 card = parse_task_card_response(res)
-                if card is not None:
+                if card is not None and card.get("self_check", True) and not _is_generic_name(card["name"]):
                     summary_dict[scenario][app][c_id] = card["name"]
                     # scope/exclusions 附加到簇元信息，随轻量缓存落盘，
                     # 供 3.4 裁决参考 / 下游经验生成划界 / Plan Recall 过滤
@@ -1223,6 +1225,11 @@ class TrajectoryRoutingPipeline:
                         "scope": card["scope"],
                         "exclusions": card["exclusions"],
                     }
+                elif card is not None:
+                    # 层 C 否决命中（self_check=false 或占位词漏网）：
+                    # 丢弃 LLM 名，走层 B 降级链（成员字段 > 指令截断）
+                    summary_dict[scenario][app][c_id] = build_bypass_cluster_name(
+                        group_items[0]['item'], f"类别 {c_id}")
                 else:
                     # 回退：按纯文本名称清洗（兼容 LLM 未按 JSON 输出的场景）。
                     # 【紧急修复】LLM 偶发返回只剩引号/空白的退化响应——strip+引号
@@ -1231,7 +1238,12 @@ class TrajectoryRoutingPipeline:
                     # 修复：先安全取首行再判空，退化响应回退占位名"类别 {c_id}"
                     cleaned_lines = res.strip().replace('"', '').replace("'", "").splitlines()
                     clean_name = cleaned_lines[0].strip() if cleaned_lines else ""
-                    summary_dict[scenario][app][c_id] = clean_name if clean_name else f"类别 {c_id}"
+                    # 纯文本回退名同样过泛化否决
+                    if clean_name and not _is_generic_name(clean_name):
+                        summary_dict[scenario][app][c_id] = clean_name
+                    else:
+                        summary_dict[scenario][app][c_id] = build_bypass_cluster_name(
+                            group_items[0]['item'], f"类别 {c_id}")
 
         self._set_wall_time("stage1_2_cluster_llm_naming", time.perf_counter() - t_naming_start)
 
