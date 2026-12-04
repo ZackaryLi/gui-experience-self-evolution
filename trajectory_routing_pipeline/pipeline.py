@@ -65,6 +65,78 @@ def get_normalized_key(app: str, instruction: str) -> str:
     raw_key = f"{clean_app}#{clean_instr}"
     return hashlib.md5(raw_key.encode('utf-8')).hexdigest()
 
+
+# ============================================================================
+# 小簇旁路命名（GENERIC_NAME_FIX_PLAN.md 层 B）
+#
+# 背景：裁决退役 + 0.13 过分割后，单成员簇/单一采样簇占大头，其命名走
+# 旁路直接透传 core_intent——而 core_intent 是提取产物中抽象程度最高、
+# 信息量最低的字段（"执行指定任务"类泛化名的批量逐字重复即由此产生，
+# temperature=0.2 的 LLM 不可能批量撞名）。
+# 修正：透传优先级换成信息量更高的字段组合，全部候选泛化时降级为
+# 成员原始指令截断（指令原文是链路中唯一未经抽象的信息源）。
+# 泛化判定此处用占位词内联最小版（层 D 检测器正式落地后应替换为
+# 其调用）。
+# ============================================================================
+
+# 泛化判定（层 D 检测器的最小内联版，分级判定防误杀）：
+# - 强占位词（指定/相关/业务）：命中即泛化——"执行指定任务"类泛化名全部含此特征；
+# - 弱泛化词（任务/内容/操作/页面/功能/信息）：单独出现不算泛化（"执行签到任务"
+#   含具体业务"签到"，是合格名），仅当剔除弱词后剩余内容 ≤2 字才判泛化
+#   （如"执行任务"剔除后只剩"执行"）。
+_GENERIC_STRONG_MARKERS = ("指定", "相关", "业务")
+_GENERIC_WEAK_WORDS = ("任务", "内容", "操作", "页面", "功能", "信息")
+
+
+def _is_generic_name(name: str) -> bool:
+    """泛化名最小判定（待层 D 检测器正式落地后替换为调用其实现）。"""
+    if not name:
+        return True
+    if any(marker in name for marker in _GENERIC_STRONG_MARKERS):
+        return True
+    stripped = name
+    for weak in _GENERIC_WEAK_WORDS:
+        stripped = stripped.replace(weak, "")
+    return len(stripped.strip()) <= 2
+
+
+def _truncate_instruction(instruction: str, limit: int = 12) -> str:
+    """成员原始指令截断——降级兜底，指令原文永远比抽象短语具体。"""
+    text = instruction.strip()
+    return text[:limit].strip() if text else ""
+
+
+def build_bypass_cluster_name(item: dict, fallback_label: str) -> str:
+    """单成员簇的旁路命名（层 B 降级链）。
+
+    优先级：specific_target > core_action+specific_target > core_intent
+    → 全部候选泛化时降级为原始指令截断 → 指令也不可用时回退占位名。
+    """
+    action = str(item.get("core_action", "") or "").strip()
+    target = str(item.get("target", "") or "").strip()
+    intent = str(item.get("intent", "") or "").strip()
+
+    candidates = []
+    if target:
+        candidates.append(target)
+    if action and target:
+        candidates.append(f"{action} {target}")
+    if intent:
+        candidates.append(intent)
+
+    for cand in candidates:
+        if cand and not _is_generic_name(cand):
+            return cand
+
+    # 全部候选泛化 → 指令截断兜底
+    instruction = _truncate_instruction(str(item.get("instruction", "") or ""))
+    if instruction:
+        return instruction
+    # 指令不可用：取最长候选（有具体信息总比占位名强）
+    if candidates:
+        return max(candidates, key=len)
+    return fallback_label
+
 def build_composite_text(item: dict) -> str:
     """拼接向量文本（方案 3.2a）：core_action + target + attributes。
 
@@ -1068,8 +1140,10 @@ class TrajectoryRoutingPipeline:
 
                 for c_id, group_items in cluster_groups.items():
                     if len(group_items) == 1:
-                        single_intent = (group_items[0]['item'].get('intent') or "").strip()
-                        summary_dict[scenario][app][c_id] = single_intent if single_intent else f"类别 {c_id}"
+                        # 层 B：旁路不再透传 core_intent（最泛字段），改走降级链
+                        # target > action+target > intent > 指令截断
+                        summary_dict[scenario][app][c_id] = build_bypass_cluster_name(
+                            group_items[0]['item'], f"类别 {c_id}")
                         continue
 
                     g_indices = [it['global_index'] for it in group_items]
@@ -1088,7 +1162,13 @@ class TrajectoryRoutingPipeline:
                         summary_dict[scenario][app][c_id] = f"类别 {c_id}"
                         continue
                     if len(unique_sampled) == 1:
-                        summary_dict[scenario][app][c_id] = unique_sampled[0]
+                        # 层 B：采样短语唯一且非泛化 → 保持透传（现行为不变）；
+                        # 泛化（如"执行指定任务"）→ 用成员字段降级链逐个尝试
+                        if not _is_generic_name(unique_sampled[0]):
+                            summary_dict[scenario][app][c_id] = unique_sampled[0]
+                            continue
+                        summary_dict[scenario][app][c_id] = build_bypass_cluster_name(
+                            group_items[0]['item'], f"类别 {c_id}")
                         continue
 
                     intents_str = "\n".join([f"- {txt}" for txt in unique_sampled])
