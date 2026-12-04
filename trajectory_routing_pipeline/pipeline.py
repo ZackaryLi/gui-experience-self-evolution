@@ -592,8 +592,36 @@ class TrajectoryRoutingPipeline:
 
         steps = []
         step_counter = 1
+        # 改进 3（STAGE2_PREPROCESS_PERF_PLAN）：有效步数并入构建循环顺手统计，
+        # 消灭 calc_valid_step 的第二遍"键正则+排序+遍历"。判据与 calc_valid_step
+        # 逐字一致：manager_action 为空、action 非空、不含 do_nothing()、非
+        # "等待/重新"开头、连续重复过滤（字符串全同或 click 坐标全同）。
+        # 遍历顺序 = 构建顺序 = step_id 升序，与原函数 get_sorted_steps 语义等价。
+        valid_step_count = 0
+        last_valid_act = None
+        # click 坐标提取正则（与 calc_valid_step 相同）
+        click_pattern = re.compile(r'click\(\[.*?\]\)')
 
         current_thought = None
+
+        def _count_valid_action(act_value: str, manager_act_value):
+            nonlocal valid_step_count, last_valid_act
+            act = str(act_value or "").strip()
+            if (not manager_act_value and act and
+                    "do_nothing()" not in act and
+                    not act.startswith("等待") and
+                    not act.startswith("重新")):
+                is_duplicate = False
+                if act == last_valid_act:
+                    is_duplicate = True
+                elif last_valid_act is not None:
+                    curr_click = click_pattern.search(act)
+                    last_click = click_pattern.search(last_valid_act)
+                    if curr_click and last_click and curr_click.group() == last_click.group():
+                        is_duplicate = True
+                if not is_duplicate:
+                    valid_step_count += 1
+                    last_valid_act = act
 
         for match in _TRAJECTORY_STEP_PATTERN.finditer(cleaned_str):
             block_type = match.group(1).strip()
@@ -621,6 +649,7 @@ class TrajectoryRoutingPipeline:
                     step_data["manager_action"] = content
                 else:
                     step_data["action"] = content
+                    _count_valid_action(content, None)
 
                 steps.append(step_data)
                 step_counter += 1
@@ -640,6 +669,9 @@ class TrajectoryRoutingPipeline:
                 "thought": action_purpose,
                 "action": last_action
             })
+            # 末步（lastAction）同样参与有效步统计——与 calc_valid_step 的
+            # 口径一致：part_2 中它是普通 action 步，manager_action 为空
+            _count_valid_action(last_action, None)
 
         part_2 = {
             f"step{idx}": {
@@ -652,7 +684,11 @@ class TrajectoryRoutingPipeline:
         if not part_2:
             return raw_traj, False
 
-        return {**part_1, **part_2}, True
+        # 改进 3：有效步数随标准化结果携带，下游免二次解析
+        # （calc_valid_step 保留用于已落盘轨迹的兼容路径）
+        result = {**part_1, **part_2}
+        result["valid_step_count"] = valid_step_count
+        return result, True
 
     def _normalize_trajectory_with_validation(
             self,
@@ -670,8 +706,11 @@ class TrajectoryRoutingPipeline:
                 traj.update({"parse_failed_reason": "轨迹数据异常，解析无结果"})
                 return "parse_failed", traj
 
-            # 2. 拒答检测
-            valid_step = self.calc_valid_step(traj)
+            # 2. 拒答检测（改进 3：标准化时已顺手统计有效步数，优先读携带值；
+            #    缺失（旧格式轨迹）时回退原函数二次解析）
+            valid_step = traj.get("valid_step_count")
+            if valid_step is None:
+                valid_step = self.calc_valid_step(traj)
             if valid_step <= self.min_validate_step:
 
                 if "lastAction" not in raw_traj:
