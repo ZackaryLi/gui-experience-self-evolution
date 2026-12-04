@@ -464,15 +464,48 @@ class TrajectoryRoutingPipeline:
 
     @staticmethod
     def load_json_data(file_path: str):
+        """加载 JSON / JSONL 数据文件（STAGE2_PREPROCESS_PERF_PLAN 改进 4）。
+
+        先读首行探格式再决定解析路径——旧实现无条件先对整文件做
+        json.load，JSONL 大文件必然失败：整文件已读入内存+解析失败后
+        再逐行重读第二遍，白付一次完整 I/O + 解析尝试（大文件分钟级）。
+        现格式探测只读首行；JSONL 路径逐行流式累积（跳过坏行，与
+        旧实现的容错口径一致），不再 readlines() 全量驻留。
+        """
         try:
             with open(file_path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                first_line = f.readline()
         except Exception:
-            try:
+            return []
+        if not first_line.strip():
+            return []
+
+        # 探测：首行可独立解析为完整 JSON 对象 → JSONL；否则整体按单 JSON 处理
+        try:
+            json.loads(first_line)
+            is_jsonl = True
+        except json.JSONDecodeError:
+            is_jsonl = False
+
+        try:
+            if is_jsonl:
+                items = []
                 with open(file_path, "r", encoding="utf-8") as f:
-                    return [json.loads(line) for line in f.readlines()]
-            except Exception:
-                return []
+                    # 首行已验证合法，从它开始逐行解析，坏行跳过（容错口径同旧实现）
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            items.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            continue
+                return items
+            with open(file_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else [data]
+        except Exception:
+            return []
 
     @staticmethod
     def calc_valid_step(trajectory: t.Dict[str, t.Any]) -> int:
