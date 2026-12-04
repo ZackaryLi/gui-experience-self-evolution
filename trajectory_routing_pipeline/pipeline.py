@@ -1425,72 +1425,93 @@ class TrajectoryRoutingPipeline:
         # =========================================================================
         # 3. 逐个文件读取，【先注入聚类结果】，再进行合法性分流
         # =========================================================================
+        # 改进 5（STAGE2_PREPROCESS_PERF_PLAN）：预处理段并行化——逐轨迹解析是
+        # 无状态纯函数（normalize/拒答校验/MD5/查表），分批丢线程池并发执行，
+        # 串行 50k 条的单线程时间变 4 线程并发。关键约束：write_queue.put 是
+        # 协程操作不能在线程内调——两阶段分离：线程内完成"解析+挂标签+分流
+        # 判定"，批结果回主事件循环后统一入队/收集。
         t_prep_start = time.perf_counter()  # <--- 【耗时统计】子计时 1：预处理开始
         valid_candidates = []
         status_counter = {"parse_failed": 0, "rejection_case": 0, "valid": 0, "skipped": 0}
+        _PREP_BATCH = 500
 
-        for path_str in input_file_paths:
-            self.log(f"第二阶段正在扫描并挂载文件: {path_str}")
-            data = self.load_json_data(path_str)
-            if not data:
-                self.log(f"⚠️ 文件为空或读取失败: {path_str}")
-                continue
-
-            for raw_traj in tqdm(data, desc="预处理与挂载聚类标签", unit="traj"):
-                if isinstance(raw_traj, str):
-                    try:
-                        raw_traj_dict = json.loads(raw_traj)
-                    except Exception:
-                        raw_traj_dict = {}
-                elif isinstance(raw_traj, dict):
-                    raw_traj_dict = raw_traj
-                else:
+        def _prep_one_traj(raw_traj) -> t.Tuple[str, dict]:
+            """线程内纯解析：返回 (分流状态, 轨迹)。无任何 await/队列操作。"""
+            if isinstance(raw_traj, str):
+                try:
+                    raw_traj_dict = json.loads(raw_traj)
+                except Exception:
                     raw_traj_dict = {}
+            elif isinstance(raw_traj, dict):
+                raw_traj_dict = raw_traj
+            else:
+                raw_traj_dict = {}
 
-                session_id = raw_traj_dict.get("sessionid", "")
-                if session_id and session_id in processed_session_ids:
-                    status_counter["skipped"] += 1
+            session_id = raw_traj_dict.get("sessionid", "")
+            if session_id and session_id in processed_session_ids:
+                return "skipped", raw_traj_dict
+
+            # 3.1 执行轨迹合法性与拒答校验
+            status, traj = self._normalize_trajectory_with_validation(raw_traj)
+            if not isinstance(traj, dict):
+                traj = {"raw": str(traj), "parse_failed_reason": "返回格式非字典"}
+
+            app = str(
+                traj.get("app") or raw_traj_dict.get("targetAppName") or raw_traj_dict.get("app") or "").strip()
+            instruction = str(traj.get("instruction") or raw_traj_dict.get("instruction") or "").strip()
+            if "sessionid" not in traj and session_id:
+                traj["sessionid"] = session_id
+            if "app" not in traj and app:
+                traj["app"] = app
+            if "instruction" not in traj and instruction:
+                traj["instruction"] = instruction
+
+            # 3.2 全量注入第一阶段的聚类结果
+            if app and instruction:
+                cache_key = get_normalized_key(app, instruction)
+                cached_info = global_cache.get(cache_key, {})
+            else:
+                cached_info = {}
+
+            traj['category'] = cached_info.get("category", {"category": "unknown_scenario"})
+            traj['intent'] = cached_info.get("intent", instruction)
+            traj['cluster_label'] = cached_info.get("cluster_label", -1)
+            traj['intent_cluster_name'] = cached_info.get("intent_cluster_name", "未成簇意图/噪声")
+            return status, traj
+
+        loop = asyncio.get_running_loop()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as _prep_pool:
+            for path_str in input_file_paths:
+                self.log(f"第二阶段正在扫描并挂载文件: {path_str}")
+                data = self.load_json_data(path_str)
+                if not data:
+                    self.log(f"⚠️ 文件为空或读取失败: {path_str}")
                     continue
 
-                # 3.1 执行轨迹合法性与拒答校验
-                status, traj = self._normalize_trajectory_with_validation(raw_traj)
-                if not isinstance(traj, dict):
-                    traj = {"raw": str(traj), "parse_failed_reason": "返回格式非字典"}
+                batches = [data[i: i + _PREP_BATCH] for i in range(0, len(data), _PREP_BATCH)]
+                with tqdm(total=len(data), desc="预处理与挂载聚类标签", unit="traj") as pbar:
+                    for batch in batches:
+                        # 线程内并发解析整批（纯 CPU，无 await）；gather 保序——
+                        # 入队顺序与原串行实现一致（批与批间、批内均按输入顺序）
+                        futures = [loop.run_in_executor(_prep_pool, _prep_one_traj, raw) for raw in batch]
+                        batch_results = await asyncio.gather(*futures)
+                        pbar.update(len(batch))
 
-                app = str(
-                    traj.get("app") or raw_traj_dict.get("targetAppName") or raw_traj_dict.get("app") or "").strip()
-                instruction = str(traj.get("instruction") or raw_traj_dict.get("instruction") or "").strip()
-                if "sessionid" not in traj and session_id:
-                    traj["sessionid"] = session_id
-                if "app" not in traj and app:
-                    traj["app"] = app
-                if "instruction" not in traj and instruction:
-                    traj["instruction"] = instruction
+                        # 第二阶段：回主事件循环后分流入队（协程操作）
+                        for status, traj in batch_results:
+                            if status == "skipped":
+                                status_counter["skipped"] += 1
+                            elif status == "rejection_case":
+                                status_counter["rejection_case"] += 1
+                                await write_queue.put(("rejection_case", traj))
+                            elif status == "success_parsing":
+                                status_counter["valid"] += 1
+                                valid_candidates.append(traj)
+                            else:
+                                status_counter["parse_failed"] += 1
+                                await write_queue.put(("parse_failed", traj))
 
-                # 3.2 全量注入第一阶段的聚类结果
-                if app and instruction:
-                    cache_key = get_normalized_key(app, instruction)
-                    cached_info = global_cache.get(cache_key, {})
-                else:
-                    cached_info = {}
-
-                traj['category'] = cached_info.get("category", {"category": "unknown_scenario"})
-                traj['intent'] = cached_info.get("intent", instruction)
-                traj['cluster_label'] = cached_info.get("cluster_label", -1)
-                traj['intent_cluster_name'] = cached_info.get("intent_cluster_name", "未成簇意图/噪声")
-
-                # 3.3 分流
-                if status == "rejection_case":
-                    status_counter["rejection_case"] += 1
-                    await write_queue.put(("rejection_case", traj))
-                elif status == "success_parsing":
-                    status_counter["valid"] += 1
-                    valid_candidates.append(traj)
-                else:
-                    status_counter["parse_failed"] += 1
-                    await write_queue.put(("parse_failed", traj))
-
-            await asyncio.sleep(0.1)
+                await asyncio.sleep(0.1)
 
         self._set_wall_time("stage2_0_preprocess_and_normalize",
                             time.perf_counter() - t_prep_start)  # <--- 【耗时统计】记录预处理耗时
