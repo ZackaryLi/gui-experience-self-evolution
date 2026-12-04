@@ -137,6 +137,24 @@ def build_bypass_cluster_name(item: dict, fallback_label: str) -> str:
         return max(candidates, key=len)
     return fallback_label
 
+# ============================================================================
+# 阶段二预处理正则预编译（STAGE2_PREPROCESS_PERF_PLAN 改进 1+2）
+#
+# 此前 pattern 与 vision 剔除正则在 trajectory_normalize 函数体内逐轨迹
+# re.compile，50k 条轨迹 = 50k 次编译调用；且 vision 剔除是无条件执行的
+# DOTALL 惰性量词长文本扫描。预编译为模块级常量 + 子串快速短路。
+# ============================================================================
+
+# vision 标签剔除（lastHistory 中嵌的 base64 图片数据块）
+_VISION_TAG_PATTERN = re.compile(r'<\|vision_start\|>.*?<\|vision_end\|>', re.DOTALL)
+# 步骤切分（Thought / 执行动作 / 手动操作 / 动作 / 执行操作 块）
+_TRAJECTORY_STEP_PATTERN = re.compile(
+    r'\[(Thought|[^\[\]]*(?:执行动作|手动操作|动作|执行操作)):\s*(.*?)\]'
+    r'(?=\s*(?:\[|</?br>|<\\br>|页面\d+:|$|<\|vision))',
+    re.DOTALL
+)
+
+
 def build_composite_text(item: dict) -> str:
     """拼接向量文本（方案 3.2a）：core_action + target + attributes。
 
@@ -561,7 +579,12 @@ class TrajectoryRoutingPipeline:
             "intent_scene": intent_scene
         }
 
-        cleaned_str = re.sub(r'<\|vision_start\|>.*?<\|vision_end\|>', '', trajectory_str, flags=re.DOTALL)
+        # 改进 2：子串快速短路——无 vision 标签时跳过 DOTALL 长文本正则
+        # （一次 in 检查比惰性量词扫描便宜几个量级）
+        if '<|vision_start|>' in trajectory_str:
+            cleaned_str = _VISION_TAG_PATTERN.sub('', trajectory_str)
+        else:
+            cleaned_str = trajectory_str
 
         cleaned_str = cleaned_str.strip()
         if cleaned_str.startswith('{') and cleaned_str.endswith('}'):
@@ -570,15 +593,9 @@ class TrajectoryRoutingPipeline:
         steps = []
         step_counter = 1
 
-        pattern = re.compile(
-            r'\[(Thought|[^\[\]]*(?:执行动作|手动操作|动作|执行操作)):\s*(.*?)\]'
-            r'(?=\s*(?:\[|</?br>|<\\br>|页面\d+:|$|<\|vision))',
-            re.DOTALL
-        )
-
         current_thought = None
 
-        for match in pattern.finditer(cleaned_str):
+        for match in _TRAJECTORY_STEP_PATTERN.finditer(cleaned_str):
             block_type = match.group(1).strip()
             content = match.group(2).strip()
 
