@@ -1954,16 +1954,18 @@ class PlanGenerationPipeline:
             self,
             app: str,
             intent: str,
+            plan_content: str,
             instructions: List[str],
             generated_num: int,
             count_usage: bool = False,
             task_cls: str = "",
     ) -> List[str] | Tuple[List[str], Dict[str, int]]:
         '''
-        根据 Intent 和 Instructions 清洗现有的重复指令，并生成更多样性的新指令。
+        根据 Intent、最终 Plan 和 Instructions 清洗现有指令，并生成范围一致的多样化新指令。
 
         Args:
             intent: 具体的意图描述
+            plan_content: 最终执行计划正文，用于约束指令的实际能力范围
             instructions: 现有的 instruction 列表（可能包含高度相似的冗余数据）
             generated_num: 期望最终达到的 instruction 总数
 
@@ -1976,7 +1978,7 @@ class PlanGenerationPipeline:
 
         # 设计 Prompt：要求 LLM 同时处理“去重”和“补充生成”
         prompt = f"""
-    你是一个专业的指令生成与优化助手。请根据下面提供的具体意图（Intent）和现有的指令示例，清理高度相似的指令，并生成具有更高多样性的新指令。
+    你是一个专业的指令生成与优化助手。请根据下面提供的具体意图（Intent）、最终执行计划正文和现有指令示例，清理重复或超出实际能力范围的指令，并生成与正文终点一致的多样化新指令。
 
     【app】
     {app}
@@ -1984,15 +1986,20 @@ class PlanGenerationPipeline:
     【意图描述】
     {intent}
 
-    【现有指令示例】（可能包含高度相似的重复项）
+    【最终执行计划正文】（所有指令必须与其实际操作范围和终点对齐）
+    {plan_content}
+
+    【现有指令示例】（可能包含高度相似的重复项或意图外噪声）
     {existing_inst_str}
 
     【任务要求】
-    1. 去重与筛选：审查【现有指令示例】，剔除其中表达高度相似或重复的指令，仅保留具备多样性的优质指令。
-    2. 补充生成：在保留的指令基础上，补充生成全新的指令，使得最终输出的指令总数严格等于 {generated_num} 个。所有指令必须符合上述【意图描述】以及【app】场景。
-    3. 全局多样性：所有指令（包含保留的旧指令和新生成的指令）在表达方式、句式结构、语气或具体场景上都应保持多样性，绝对避免相互之间高度重复。
-    4. 输出格式：请直接输出最终组合好的 {generated_num} 个指令，每个指令占一行。
-    5. 严格限制：不要输出任何开场白、解释性文字、序号（如"1."、"2."）或项目符号（如"-"、"*"），纯文本输出即可。
+    1. 范围对齐：先从【意图描述】和【最终执行计划正文】共同确定操作方向、业务对象、必要限定、目标数量、目标状态和停止终点。每条保留或生成的指令都必须同时符合二者，不得只凭宽意图扩大正文能力。
+    2. 去重与筛选：审查【现有指令示例】，剔除表达高度相似或重复的指令，以及与正文业务对象、操作方向、目标状态或终点不一致的噪声指令，仅保留具备多样性且正文能够完成的优质指令。
+    3. 参数变体边界：正文已抽象为 `<目标座位>` 等参数且有原始指令证据支持时，可保留或生成相应的具体参数变体；正文只支持主驾时，不得生成副驾、前排、全车或同时开启两个座位等指令。开启/关闭、加热/通风、单个/多个等范围和效果不得互相扩张。
+    4. 补充生成：在保留的合规指令基础上补充新指令，使最终输出的“保留指令 + 新指令”总数严格等于 {generated_num} 个。新指令不得要求正文之外的页面、动作、对象、数量、授权或业务结果。
+    5. 全局多样性：多样性只能体现在表达方式、句式结构、语气或有证据支持的参数变体上，绝对避免相互之间高度重复，不得通过扩大任务范围制造多样性。
+    6. 输出格式：请直接输出最终组合好的 {generated_num} 个指令，每个指令占一行。
+    7. 严格限制：不要输出任何开场白、解释性文字、序号（如"1."、"2."）或项目符号（如"-"、"*"），纯文本输出即可。
     """
 
         llm_result = await self._ainvoke_llm(
@@ -2096,10 +2103,14 @@ class PlanGenerationPipeline:
                     task_cls = p_json.get("task_cls", scenario)
                     app = generated_plans["app"]
                     intent = generated_plans["intent"]
+                    plan_content = "->".join(
+                        ["->".join(item['mapped_actions']) for item in generated_plans["execution_plan"]]
+                    )
                     try:
                         instruction_result = await self.llm_gen_instructions(
                             app=app,
                             intent=intent,
+                            plan_content=plan_content,
                             instructions=original_instructions,
                             generated_num=7,
                             count_usage=count_usage,
@@ -2151,7 +2162,7 @@ class PlanGenerationPipeline:
                             ),
                         ))
 
-                    final_instructions = original_instructions + new_instructions
+                    final_instructions = new_instructions
                     out = {
                         "_id": "",
                         "date": date.replace("-", ""),
@@ -2161,9 +2172,7 @@ class PlanGenerationPipeline:
                         "bundle_name": [],
                         "instructions": final_instructions,
                         "difficulty": "",
-                        "content": "->".join(
-                            ["->".join(item['mapped_actions']) for item in
-                             generated_plans["execution_plan"]]),
+                        "content": plan_content,
                         "task_id": "",
                         "confidence": generated_plans.get("confidence"),
                         "confidence_details": generated_plans.get("confidence_breakdown"),
