@@ -4,7 +4,9 @@ import re
 import json
 import copy
 import asyncio
+import time
 import numpy as np
+from dataclasses import dataclass
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple
 from collections import defaultdict
@@ -19,7 +21,7 @@ from tqdm.asyncio import tqdm_asyncio
 from .log import log
 from .llm import LLMAgent
 
-from .prompt_v2 import (
+from .prompt import (
     build_candidate_golden_path_prompt,
     build_golden_path_prompt,
     build_redundant_prompt,
@@ -27,7 +29,7 @@ from .prompt_v2 import (
     build_from_scratch_plan_prompt,
     build_plan_diff_prompt,
     build_baseline_plan_selection_prompt,
-    build_confidence_review_prompt
+    build_confidence_review_prompt, build_confidence_review_prompt_with_rubrics
 )
 
 from .schemas import (
@@ -54,6 +56,58 @@ MAX_LLM_CONCURRENCY = 6
 MLOPS_MODEL = "qwen38-27b-vl"
 MAX_EMBEDDING_CONCURRENCY = 20
 MAX_INPUT_SIZE = 25
+
+
+@dataclass(frozen=True)
+class LLMTokenUsage:
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
+    total_tokens: Optional[int] = None
+    usage_available: bool = False
+
+    @classmethod
+    def from_dict(cls, usage: Optional[Dict[str, Any]]) -> "LLMTokenUsage":
+        if not isinstance(usage, dict):
+            return cls()
+
+        def normalize(value: Any) -> Optional[int]:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                return None
+            return value
+
+        prompt_tokens = normalize(usage.get("prompt_tokens"))
+        completion_tokens = normalize(usage.get("completion_tokens"))
+        total_tokens = normalize(usage.get("total_tokens"))
+        if prompt_tokens is None and total_tokens is not None and completion_tokens is not None:
+            prompt_tokens = max(0, total_tokens - completion_tokens)
+
+        return cls(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            usage_available=any(
+                value is not None for value in (prompt_tokens, completion_tokens, total_tokens)
+            ),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+            "usage_available": self.usage_available,
+        }
+
+
+@dataclass(frozen=True)
+class LLMCallResult:
+    content: Optional[str]
+    usage: LLMTokenUsage
+    stage: str
+    task_cls: str = ""
+    app: str = ""
+    intent: str = ""
+    stage_attempt: int = 1
 
 
 class PlanGenerationError(Exception):
@@ -225,6 +279,8 @@ class PlanGenerationPipeline:
         )
 
         self.sampling_method = random_sampling
+        self.token_usage_report: Optional[Dict[str, Any]] = None
+        self._llm_call_records: List[LLMCallResult] = []
 
         # 置信度计算配置与校准器
         self.confidence_config = confidence_config or ConfidenceConfig()
@@ -385,13 +441,340 @@ class PlanGenerationPipeline:
                     return False, f"阶段{p_idx}动作{a_idx}不符合 '页面（执行动作）' 格式"
         return True, ""
 
+    def _log_llm_stage_stats(
+            self,
+            *,
+            stage: str,
+            task_cls: str,
+            app: str,
+            intent: str,
+            stage_attempt: int,
+            duration_seconds: float,
+            usage: LLMTokenUsage,
+            response_received: bool,
+            error_type: Optional[str] = None,
+    ):
+        log_file = (
+            self._intent_log_file(task_cls, app, intent)
+            if task_cls and app and intent
+            else self.out_dir / "pipeline.log"
+        )
+
+        def format_tokens(value: Optional[int]) -> str:
+            return str(value) if value is not None else "NA"
+
+        fields = [
+            f"stage={stage}",
+            f"task_cls={task_cls}",
+            f"app={app}",
+            f"intent={intent}",
+            f"attempt={stage_attempt}",
+            f"duration_seconds={duration_seconds:.3f}",
+            f"prompt_tokens={format_tokens(usage.prompt_tokens)}",
+            f"completion_tokens={format_tokens(usage.completion_tokens)}",
+            f"total_tokens={format_tokens(usage.total_tokens)}",
+            f"response_received={response_received}",
+            f"usage_available={usage.usage_available}",
+        ]
+        if error_type:
+            fields.append(f"error_type={error_type}")
+        log("[LLM阶段统计] " + " | ".join(fields), log_file)
+
+    async def _ainvoke_llm(
+            self,
+            prompt: str,
+            *,
+            stage: str,
+            count_usage: bool = False,
+            temperature: Optional[float] = None,
+            task_cls: str = "",
+            app: str = "",
+            intent: str = "",
+            stage_attempt: int = 1,
+    ) -> LLMCallResult:
+        started_at = time.perf_counter()
+        try:
+            raw_response = await self.llm.ainvoke(
+                prompt,
+                temperature=temperature,
+                count_usage=count_usage,
+            )
+        except Exception as e:
+            if count_usage:
+                self._log_llm_stage_stats(
+                    stage=stage,
+                    task_cls=task_cls,
+                    app=app,
+                    intent=intent,
+                    stage_attempt=stage_attempt,
+                    duration_seconds=time.perf_counter() - started_at,
+                    usage=LLMTokenUsage(),
+                    response_received=False,
+                    error_type=type(e).__name__,
+                )
+            raise
+
+        if isinstance(raw_response, tuple):
+            content, raw_usage = raw_response
+        else:
+            content, raw_usage = raw_response, None
+
+        result = LLMCallResult(
+            content=content,
+            usage=LLMTokenUsage.from_dict(raw_usage),
+            stage=stage,
+            task_cls=task_cls,
+            app=app,
+            intent=intent,
+            stage_attempt=stage_attempt,
+        )
+        if count_usage:
+            self._llm_call_records.append(result)
+            self._log_llm_stage_stats(
+                stage=stage,
+                task_cls=task_cls,
+                app=app,
+                intent=intent,
+                stage_attempt=stage_attempt,
+                duration_seconds=time.perf_counter() - started_at,
+                usage=result.usage,
+                response_received=result.content is not None,
+            )
+        return result
+
     @staticmethod
-    def _accumulate_token_usage(target: Dict[str, Any], source: Optional[Dict[str, Any]]):
+    def _accumulate_token_usage(
+            target: Dict[str, Any],
+            source: Optional[Dict[str, Any]] | LLMTokenUsage,
+    ):
         """将一次 LLM 调用的 token 用量累加进目标统计（值为 int，缺失/None 按 0 处理）"""
+        if isinstance(source, LLMTokenUsage):
+            source = source.to_dict()
         if not source:
             return
-        for key in ("total_tokens", "completion_tokens"):
+        for key in ("prompt_tokens", "total_tokens", "completion_tokens"):
             target[key] = target.get(key, 0) + (source.get(key) or 0)
+
+    @staticmethod
+    def _empty_token_usage() -> Dict[str, int]:
+        return {"prompt_tokens": 0, "total_tokens": 0, "completion_tokens": 0}
+
+    @staticmethod
+    def _count_part_for_stage(stage: str) -> str:
+        if stage in {
+            "candidate_golden_path",
+            "baseline_plan_selection",
+            "golden_path_merge",
+            "redundancy_analysis",
+        }:
+            return "intent group analysis"
+        if stage in {"plan_generation", "plan_diff_review", "confidence_review"}:
+            return "plan generation"
+        return stage
+
+    def _get_llm_calls(
+            self,
+            task_cls: str,
+            app: str,
+            intent: str,
+            stage: Optional[str] = None,
+    ) -> List[LLMCallResult]:
+        return [
+            call for call in self._llm_call_records
+            if call.task_cls == task_cls
+            and call.app == app
+            and call.intent == intent
+            and (stage is None or call.stage == stage)
+        ]
+
+    def _get_llm_usage_records(
+            self,
+            task_cls: str,
+            app: str,
+            intent: str,
+            stage: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        records = []
+        for call in self._get_llm_calls(task_cls, app, intent, stage):
+            usage = call.usage.to_dict()
+            usage["count_part"] = self._count_part_for_stage(call.stage)
+            records.append(usage)
+        return records
+
+    @staticmethod
+    def _empty_call_stats() -> Dict[str, int]:
+        return {
+            "total_calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "missing_usage_calls": 0,
+        }
+
+    @classmethod
+    def _empty_stage_usage(cls) -> Dict[str, int]:
+        return {
+            **cls._empty_token_usage(),
+            "call_count": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "missing_usage_calls": 0,
+        }
+
+    @classmethod
+    def _summarize_llm_calls(
+            cls,
+            calls: Optional[List[LLMCallResult]],
+    ) -> Tuple[Dict[str, int], Dict[str, Dict[str, int]], List[Dict[str, Any]]]:
+        call_stats = cls._empty_call_stats()
+        by_stage: Dict[str, Dict[str, int]] = {}
+        call_records = []
+
+        for call in calls or []:
+            response_received = call.content is not None
+            call_stats["total_calls"] += 1
+            status_key = "successful_calls" if response_received else "failed_calls"
+            call_stats[status_key] += 1
+            if not call.usage.usage_available:
+                call_stats["missing_usage_calls"] += 1
+
+            stage_usage = by_stage.setdefault(call.stage, cls._empty_stage_usage())
+            cls._accumulate_token_usage(stage_usage, call.usage)
+            stage_usage["call_count"] += 1
+            stage_usage[status_key] += 1
+            if not call.usage.usage_available:
+                stage_usage["missing_usage_calls"] += 1
+
+            call_records.append({
+                "stage": call.stage,
+                "stage_attempt": call.stage_attempt,
+                "response_received": response_received,
+                "token_usage": call.usage.to_dict(),
+            })
+
+        return call_stats, by_stage, call_records
+
+    @classmethod
+    def _summarize_token_usage_records(
+            cls,
+            records: Optional[List[Dict[str, Any]]],
+    ) -> Tuple[Dict[str, int], Dict[str, Dict[str, int]]]:
+        total = cls._empty_token_usage()
+        by_part: Dict[str, Dict[str, int]] = {}
+        for record in records or []:
+            part = record.get("count_part", "unknown")
+            part_usage = by_part.setdefault(part, cls._empty_token_usage())
+            cls._accumulate_token_usage(total, record)
+            cls._accumulate_token_usage(part_usage, record)
+        return total, by_part
+
+    @classmethod
+    def _build_intent_usage_record(
+            cls,
+            task_cls: str,
+            app: str,
+            intent: str,
+            result_status: str,
+            records: Optional[List[Dict[str, Any]]] = None,
+            error_type: Optional[str] = None,
+            calls: Optional[List[LLMCallResult]] = None,
+    ) -> Dict[str, Any]:
+        total, by_part = cls._summarize_token_usage_records(records)
+        call_stats, by_stage, call_records = cls._summarize_llm_calls(calls)
+        result = {
+            "task_cls": task_cls,
+            "app": app,
+            "intent": intent,
+            "result_status": result_status,
+            "token_usage": total,
+            "by_part": by_part,
+            "by_stage": by_stage,
+            "call_stats": call_stats,
+            "call_records": call_records,
+        }
+        if error_type:
+            result["error_type"] = error_type
+        return result
+
+    @staticmethod
+    def _intent_usage_key(record: Dict[str, Any]) -> str:
+        return f"{record['task_cls']}:{record['app']}:{record['intent']}"
+
+    @classmethod
+    def _build_token_usage_report(
+            cls,
+            started_at: str,
+            intent_records: List[Dict[str, Any]],
+            status: str,
+            error_type: Optional[str] = None,
+            workflow: str = "plan_generation",
+    ) -> Dict[str, Any]:
+        total = cls._empty_token_usage()
+        by_part: Dict[str, Dict[str, int]] = {}
+        by_stage: Dict[str, Dict[str, int]] = {}
+        call_stats = cls._empty_call_stats()
+        intent_counts = {"succeeded": 0, "failed": 0, "cached": 0}
+        by_intent = {}
+
+        for record in intent_records:
+            result_status = record["result_status"]
+            count_key = {"success": "succeeded", "cache": "cached"}.get(result_status, result_status)
+            if count_key in intent_counts:
+                intent_counts[count_key] += 1
+
+            cls._accumulate_token_usage(total, record["token_usage"])
+            for part, usage in record["by_part"].items():
+                part_total = by_part.setdefault(part, cls._empty_token_usage())
+                cls._accumulate_token_usage(part_total, usage)
+            for stage, usage in record["by_stage"].items():
+                stage_total = by_stage.setdefault(stage, cls._empty_stage_usage())
+                cls._accumulate_token_usage(stage_total, usage)
+                for key in ("call_count", "successful_calls", "failed_calls", "missing_usage_calls"):
+                    stage_total[key] += usage[key]
+            for key in call_stats:
+                call_stats[key] += record["call_stats"][key]
+            by_intent[cls._intent_usage_key(record)] = record
+
+        report = {
+            "report_version": 2,
+            "workflow": workflow,
+            "started_at": started_at,
+            "finished_at": datetime.now().isoformat(),
+            "status": status,
+            "token_usage_complete": call_stats["missing_usage_calls"] == 0,
+            "token_usage": {
+                "all_stages_total": total,
+                "by_part": by_part,
+                "by_stage": by_stage,
+                "by_intent": by_intent,
+            },
+            "calls": {
+                **call_stats,
+                "successful_call_definition": "content_returned",
+                "length_truncated_calls": None,
+                "truncation_tracking_available": False,
+            },
+            "intents": intent_counts,
+        }
+        if error_type:
+            report["error_type"] = error_type
+        return report
+
+    def _write_token_usage_report(self, filename: str = "perf_and_token_report.json"):
+        if self.token_usage_report is None:
+            return
+        report_file = self.out_dir / filename
+        temp_file = self.out_dir / f"{filename}.tmp"
+        try:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+            with open(temp_file, "w", encoding="utf-8") as f:
+                json.dump(self.token_usage_report, f, ensure_ascii=False, indent=2)
+            os.replace(temp_file, report_file)
+        except Exception as e:
+            try:
+                temp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            log(f"Token 统计报告写入失败: {type(e).__name__}: {e}", self.out_dir / "pipeline.log")
 
     # =========================
     # 1. 数据加载与解析 (CPU 密集型，保持同步)
@@ -490,9 +873,18 @@ class PlanGenerationPipeline:
 
         while retries < self.max_retries:
             try:
-                raw_output = await self.llm.ainvoke(prompt, count_usage=count_usage)
-                if isinstance(raw_output, tuple):
-                    raw_output, token_usage = raw_output
+                llm_result = await self._ainvoke_llm(
+                    prompt,
+                    stage="candidate_golden_path",
+                    count_usage=count_usage,
+                    task_cls=task_cls,
+                    app=app,
+                    intent=intent,
+                    stage_attempt=retries + 1,
+                )
+                raw_output = llm_result.content
+                if count_usage:
+                    self._accumulate_token_usage(token_usage, llm_result.usage)
                 parsed = self.extract_json_from_text(raw_output)
 
                 results = []
@@ -533,9 +925,18 @@ class PlanGenerationPipeline:
 
         while retries < self.max_retries:
             try:
-                raw_output = await self.llm.ainvoke(prompt, count_usage=count_usage)
-                if isinstance(raw_output, tuple):
-                    raw_output, token_usage = raw_output
+                llm_result = await self._ainvoke_llm(
+                    prompt,
+                    stage="golden_path_merge",
+                    count_usage=count_usage,
+                    task_cls=task_cls,
+                    app=app,
+                    intent=intent,
+                    stage_attempt=retries + 1,
+                )
+                raw_output = llm_result.content
+                if count_usage:
+                    self._accumulate_token_usage(token_usage, llm_result.usage)
                 parsed = self.extract_json_from_text(raw_output)
                 golden_pattern = GoldenPathPattern(
                     golden_path=parsed.get("optimal_path", []),
@@ -573,9 +974,18 @@ class PlanGenerationPipeline:
 
         while retries < self.max_retries:
             try:
-                raw_output = await self.llm.ainvoke(prompt, count_usage=count_usage)
-                if isinstance(raw_output, tuple):
-                    raw_output, token_usage = raw_output
+                llm_result = await self._ainvoke_llm(
+                    prompt,
+                    stage="baseline_plan_selection",
+                    count_usage=count_usage,
+                    task_cls=task_cls,
+                    app=app,
+                    intent=intent,
+                    stage_attempt=retries + 1,
+                )
+                raw_output = llm_result.content
+                if count_usage:
+                    self._accumulate_token_usage(token_usage, llm_result.usage)
                 parsed = self.extract_json_from_text(raw_output)
                 return parsed if not count_usage else (parsed, token_usage)
             except Exception as e:
@@ -603,9 +1013,18 @@ class PlanGenerationPipeline:
 
         while retries < self.max_retries:
             try:
-                raw_output = await self.llm.ainvoke(prompt, count_usage=count_usage)
-                if isinstance(raw_output, tuple):
-                    raw_output, token_usage = raw_output
+                llm_result = await self._ainvoke_llm(
+                    prompt,
+                    stage="redundancy_analysis",
+                    count_usage=count_usage,
+                    task_cls=task_cls,
+                    app=app,
+                    intent=intent,
+                    stage_attempt=retries + 1,
+                )
+                raw_output = llm_result.content
+                if count_usage:
+                    self._accumulate_token_usage(token_usage, llm_result.usage)
                 parsed = self.extract_json_from_text(raw_output)
                 patterns = []
                 for traj in parsed.get("trajectory_diagnostics", []):
@@ -793,10 +1212,18 @@ class PlanGenerationPipeline:
         while retries < self.max_retries:
             validation_errors: List[str] = []
             try:
-                raw_output = await self.llm.ainvoke(current_prompt, count_usage=count_usage)
-                if isinstance(raw_output, tuple):
-                    raw_output, gen_usage = raw_output
-                    self._accumulate_token_usage(token_usage, gen_usage)
+                llm_result = await self._ainvoke_llm(
+                    current_prompt,
+                    stage="plan_generation",
+                    count_usage=count_usage,
+                    task_cls=task_cls,
+                    app=app,
+                    intent=intent,
+                    stage_attempt=retries + 1,
+                )
+                raw_output = llm_result.content
+                if count_usage:
+                    self._accumulate_token_usage(token_usage, llm_result.usage)
                 parsed = self.extract_json_from_text(raw_output)
 
                 validation_errors = self._validate_plan_parsed(parsed)
@@ -825,10 +1252,18 @@ class PlanGenerationPipeline:
                             new_plan_json_str=json.dumps(self.dataclass_to_dict(plan), ensure_ascii=False),
                             diagnostics_summary=vulnerability_summary
                         )
-                        diff_raw = await self.llm.ainvoke(diff_prompt, count_usage=count_usage)
-                        if isinstance(diff_raw, tuple):
-                            diff_raw, diff_usage = diff_raw
-                            self._accumulate_token_usage(token_usage, diff_usage)
+                        diff_result = await self._ainvoke_llm(
+                            diff_prompt,
+                            stage="plan_diff_review",
+                            count_usage=count_usage,
+                            task_cls=task_cls,
+                            app=app,
+                            intent=intent,
+                            stage_attempt=retries + 1,
+                        )
+                        diff_raw = diff_result.content
+                        if count_usage:
+                            self._accumulate_token_usage(token_usage, diff_result.usage)
                         diff_res = self.extract_json_from_text(diff_raw) if diff_raw else None
                         if diff_res:
                             plan.diff_review = diff_res
@@ -931,17 +1366,24 @@ class PlanGenerationPipeline:
                 #     f"//轨迹_{idx}: 冗余类型={rp.redundancy_types} | 缺陷诊断={rp.plan_defect_analysis}"
                 #     for idx, rp in enumerate(redundant_patterns_objs, start=1)
                 # )
-                review_prompt = build_confidence_review_prompt(
+                review_prompt = build_confidence_review_prompt_with_rubrics(
                     task_cls=task_cls,
                     app=app,
                     intent=intent,
                     instructions=[traj.instruction for traj in group.trajectories],
                     plan_content="->".join(["->".join(item.mapped_actions) for item in plan.execution_plan]),
                 )
-                review_raw = await self.llm.ainvoke(review_prompt, count_usage=count_usage)
-                if isinstance(review_raw, tuple):
-                    review_raw, review_usage = review_raw
-                    self._accumulate_token_usage(token_usage, review_usage)
+                review_result = await self._ainvoke_llm(
+                    review_prompt,
+                    stage="confidence_review",
+                    count_usage=count_usage,
+                    task_cls=task_cls,
+                    app=app,
+                    intent=intent,
+                )
+                review_raw = review_result.content
+                if count_usage:
+                    self._accumulate_token_usage(token_usage, review_result.usage)
                 review_parsed = self.extract_json_from_text(review_raw) if review_raw else None
                 if review_parsed:
                     try:
@@ -1284,13 +1726,30 @@ class PlanGenerationPipeline:
         """跨场景统一调度核心：所有场景的意图组汇入同一个并发池，
         共享 LLM 并发额度（LLMAgent 信号量）与文件写队列，
         使任意时刻尽量以最大并发调用 LLM，不受单个场景意图量多寡的影响"""
+        started_at = datetime.now().isoformat()
+        report_status = "completed"
+        report_error_type = None
+        intent_usage_records: List[Dict[str, Any]] = []
+        self.token_usage_report = None
+        self._llm_call_records = []
+
+        if count_usage:
+            for job in jobs:
+                for cached_result in job["intent_results"]:
+                    intent_usage_records.append(self._build_intent_usage_record(
+                        task_cls=cached_result.get("task_cls", job["task_cls"]),
+                        app=cached_result.get("app", job["app"]),
+                        intent=cached_result.get("intent_name", ""),
+                        result_status="cache",
+                    ))
+
         all_intent_results: List[Dict[str, Any]] = []
         write_queue = asyncio.Queue()
         writer_task = asyncio.create_task(self._file_writer_task(write_queue))
+        group_jobs = [(job, group) for job in jobs for group in job["groups"]]
+        handled_groups = set()
         try:
             # 展开所有场景的待处理意图组（保持场景顺序，gather 结果与之按序对应）
-            group_jobs = [(job, group) for job in jobs for group in job["groups"]]
-
             if group_jobs:
                 log(f"\n[全局调度] {len(jobs)} 个场景共 {len(group_jobs)} 个意图组进入并发池 (LLM并发上限 {MAX_LLM_CONCURRENCY})",
                     self.out_dir / "pipeline.log")
@@ -1314,27 +1773,99 @@ class PlanGenerationPipeline:
                 )
 
                 # 按展开顺序将结果归还到各自场景
-                for (job, _group), res in zip(group_jobs, results):
+                for (job, group), res in zip(group_jobs, results):
+                    handled_groups.add(id(group))
                     if isinstance(res, Exception):
+                        if count_usage:
+                            intent_usage_records.append(self._build_intent_usage_record(
+                                task_cls=group.task_cls,
+                                app=group.app,
+                                intent=group.intent_name,
+                                result_status="failed",
+                                records=self._get_llm_usage_records(
+                                    group.task_cls,
+                                    group.app,
+                                    group.intent_name,
+                                ),
+                                calls=self._get_llm_calls(
+                                    group.task_cls,
+                                    group.app,
+                                    group.intent_name,
+                                ),
+                                error_type=type(res).__name__,
+                            ))
                         continue
+
+                    token_usage = []
                     if len(res) == 2:
                         group_result, filename = res
                     elif len(res) == 3:
-                        group_result, filename, _token_usage = res
+                        group_result, filename, token_usage = res
                     else:
                         group_result, filename = [], ""
+
+                    if count_usage and isinstance(group_result, dict):
+                        intent_usage_records.append(self._build_intent_usage_record(
+                            task_cls=group_result.get("task_cls", group.task_cls),
+                            app=group_result.get("app", group.app),
+                            intent=group_result.get("intent_name", group.intent_name),
+                            result_status="success",
+                            records=token_usage,
+                            calls=self._get_llm_calls(
+                                group.task_cls,
+                                group.app,
+                                group.intent_name,
+                            ),
+                        ))
                     job["intent_results"].append(group_result)
                     job["successful_filenames"].append(filename)
 
             for job in jobs:
                 self._finalize_scenario(job)
                 all_intent_results.extend(job["intent_results"])
+        except Exception as e:
+            report_status = "failed"
+            report_error_type = type(e).__name__
+            if count_usage:
+                for _, group in group_jobs:
+                    if id(group) in handled_groups:
+                        continue
+                    intent_usage_records.append(self._build_intent_usage_record(
+                        task_cls=group.task_cls,
+                        app=group.app,
+                        intent=group.intent_name,
+                        result_status="failed",
+                        records=self._get_llm_usage_records(
+                            group.task_cls,
+                            group.app,
+                            group.intent_name,
+                        ),
+                        calls=self._get_llm_calls(
+                            group.task_cls,
+                            group.app,
+                            group.intent_name,
+                        ),
+                        error_type=report_error_type,
+                    ))
+            raise
         finally:
-            await write_queue.put(None)
-            await writer_task
-            if self.llm is not None:
-                await self.llm.close()
-                self.llm = None
+            try:
+                await write_queue.put(None)
+                await writer_task
+            finally:
+                try:
+                    if self.llm is not None:
+                        await self.llm.close()
+                        self.llm = None
+                finally:
+                    if count_usage:
+                        self.token_usage_report = self._build_token_usage_report(
+                            started_at=started_at,
+                            intent_records=intent_usage_records,
+                            status=report_status,
+                            error_type=report_error_type,
+                        )
+                        self._write_token_usage_report()
         return all_intent_results
 
     async def run_pipeline(
@@ -1351,7 +1882,7 @@ class PlanGenerationPipeline:
 
         job = self._prepare_scenario(input_data, task_cls, app, target_intents)
         if job is None:
-            return []
+            return await self._run_scenario_jobs([], count_usage=True) if count_usage else []
         return await self._run_scenario_jobs([job], count_usage=count_usage)
 
     async def run_multi_pipeline(
@@ -1376,23 +1907,24 @@ class PlanGenerationPipeline:
             jobs.append(job)
 
         if not jobs:
-            return []
+            return await self._run_scenario_jobs([], count_usage=True) if count_usage else []
         return await self._run_scenario_jobs(jobs, count_usage=count_usage)
 
 
     def run(self, data_file: str, task_cls: str, app_name: str,
-                           intent_name: Optional[List[str]] = None):
+            intent_name: Optional[List[str]] = None, count_usage: bool = False):
         data = self.load_json(data_file)
         filtered_data = [d for d in data if d.get("cluster_effectiveness", {}).get("is_match", True)]
         self.update_work_dir(task_cls, app_name)
         if not isinstance(data, list):
             raise ValueError(f"输入数据应该是list格式，实际: {type(data)}")
-        asyncio.run(
+        return asyncio.run(
             self.run_pipeline(
                 input_data=filtered_data,
                 task_cls=task_cls,
                 app=app_name,
-                target_intents=intent_name
+                target_intents=intent_name,
+                count_usage=count_usage,
             )
         )
 
@@ -1401,6 +1933,7 @@ class PlanGenerationPipeline:
             data_file: str,
             scenarios: List[Tuple[str, str]],
             intent_name: Optional[List[str]] = None,
+            count_usage: bool = False,
     ):
         """跨场景批量执行的同步入口。scenarios 为 (task_cls, app_name) 列表，
         所有场景在一次事件循环内统一调度，最大化 LLM 并发利用率"""
@@ -1412,7 +1945,8 @@ class PlanGenerationPipeline:
             self.run_multi_pipeline(
                 input_data=filtered_data,
                 scenarios=scenarios,
-                target_intents=intent_name
+                target_intents=intent_name,
+                count_usage=count_usage,
             )
         )
 
@@ -1422,8 +1956,9 @@ class PlanGenerationPipeline:
             intent: str,
             instructions: List[str],
             generated_num: int,
-            count_usage: bool = False
-    ) -> List[str]:
+            count_usage: bool = False,
+            task_cls: str = "",
+    ) -> List[str] | Tuple[List[str], Dict[str, int]]:
         '''
         根据 Intent 和 Instructions 清洗现有的重复指令，并生成更多样性的新指令。
 
@@ -1433,7 +1968,7 @@ class PlanGenerationPipeline:
             generated_num: 期望最终达到的 instruction 总数
 
         Returns:
-            List[str]: 经过清洗并补充完整后的最终 instruction 列表（总数为 generated_num）
+            最终 instruction 列表；count_usage=True 时同时返回本次 LLM 调用的 Token 用量。
         '''
 
         # 将现有的 instructions 格式化为字符串
@@ -1460,13 +1995,24 @@ class PlanGenerationPipeline:
     5. 严格限制：不要输出任何开场白、解释性文字、序号（如"1."、"2."）或项目符号（如"-"、"*"），纯文本输出即可。
     """
 
-        # 调用 LLM API (此处假设 call_llm 是已定义的方法)
-        response = await self.llm.ainvoke(prompt, count_usage=count_usage)
+        llm_result = await self._ainvoke_llm(
+            prompt,
+            stage="instruction_generation",
+            count_usage=count_usage,
+            task_cls=task_cls,
+            app=app,
+            intent=intent,
+        )
+        response = llm_result.content
+        token_usage = {}
+        if count_usage:
+            self._accumulate_token_usage(token_usage, llm_result.usage)
 
         if not response:
             print("[错误] LLM 未返回任何结果。")
             # 如果调用失败，采取降级策略：至少去重现有的并返回
-            return list(set(instructions))[:generated_num]
+            final_instructions = list(set(instructions))[:generated_num]
+            return final_instructions if not count_usage else (final_instructions, token_usage)
 
         # 解析和清洗 LLM 返回的结果
         final_instructions = []
@@ -1486,30 +2032,34 @@ class PlanGenerationPipeline:
                 final_instructions.append(cleaned_line)
 
         # 截取所需数量（以防 LLM 生成了过多或过少的结果），如果不够则原样返回已解析的
-        return final_instructions[:generated_num]
+        final_instructions = final_instructions[:generated_num]
+        return final_instructions if not count_usage else (final_instructions, token_usage)
 
     async def _output_generated_plan_async(self, count_usage: bool = False):
         """真正的异步执行逻辑，全程共享同一个事件循环和 TCP 连接池"""
-        # 注意：如果在你的环境中初始化 LLMAgent 是懒加载的，这里不需要重新实例化。
-        # 如果你之前没有在 LLMAgent 类中实现自适应循环，可以在这里加一句确保初始化：
-
         from datetime import date
+
+        started_at = datetime.now().isoformat()
+        report_status = "completed"
+        report_error_type = None
+        intent_usage_records: List[Dict[str, Any]] = []
+        self.token_usage_report = None
+        self._llm_call_records = []
 
         today = date.today()
         date = today.strftime("%Y-%m-%d")
-
-        if self.llm is None:
-            self.llm = LLMAgent(
-                api_token=CHAT_TOKEN,
-                model=MLOPS_MODEL,
-                api_url="http://mlops.huawei.com/mlops-service/api/v2/agentService/v1/chat/completions",
-                max_concurrent=MAX_LLM_CONCURRENCY
-            )
-
-        scenario_list = [entry.name for entry in os.scandir(self.out_dir) if entry.is_dir()]
         output_plans = []
 
         try:
+            if self.llm is None:
+                self.llm = LLMAgent(
+                    api_token=CHAT_TOKEN,
+                    model=MLOPS_MODEL,
+                    api_url="http://mlops.huawei.com/mlops-service/api/v2/agentService/v1/chat/completions",
+                    max_concurrent=MAX_LLM_CONCURRENCY
+                )
+
+            scenario_list = [entry.name for entry in os.scandir(self.out_dir) if entry.is_dir()]
             for scenario in scenario_list:
                 path = self.out_dir / scenario / "intents" / "intents_index.json"
                 if os.path.exists(path):
@@ -1543,22 +2093,65 @@ class PlanGenerationPipeline:
                         tqdm.write(f"⚠️ 跳过无效结果（app/intent 为空）: {file_path}")
                         continue
 
-                    # 【关键修改 1】使用 await 替代 asyncio.run()
+                    task_cls = p_json.get("task_cls", scenario)
+                    app = generated_plans["app"]
+                    intent = generated_plans["intent"]
                     try:
-                        new_instructions = await self.llm_gen_instructions(
-                            app=generated_plans.get("app"),
-                            intent=generated_plans.get("intent"),
+                        instruction_result = await self.llm_gen_instructions(
+                            app=app,
+                            intent=intent,
                             instructions=original_instructions,
                             generated_num=7,
-                            count_usage=count_usage
+                            count_usage=count_usage,
+                            task_cls=task_cls,
                         )
+                        token_usage = []
+                        if isinstance(instruction_result, tuple):
+                            new_instructions, usage = instruction_result
+                            usage["count_part"] = "instruction_generation"
+                            token_usage.append(usage)
+                        else:
+                            new_instructions = instruction_result
                     except Exception as e:
+                        if count_usage:
+                            intent_usage_records.append(self._build_intent_usage_record(
+                                task_cls=task_cls,
+                                app=app,
+                                intent=intent,
+                                result_status="failed",
+                                records=self._get_llm_usage_records(
+                                    task_cls,
+                                    app,
+                                    intent,
+                                    stage="instruction_generation",
+                                ),
+                                calls=self._get_llm_calls(
+                                    task_cls,
+                                    app,
+                                    intent,
+                                    stage="instruction_generation",
+                                ),
+                                error_type=type(e).__name__,
+                            ))
                         tqdm.write(f"⚠️ 指令生成失败，跳过: {file_path} | {type(e).__name__}: {e}")
                         continue
 
-                    # 组合所有指令 (原有的 + 新生成的)
-                    final_instructions = original_instructions + new_instructions
+                    if count_usage:
+                        intent_usage_records.append(self._build_intent_usage_record(
+                            task_cls=task_cls,
+                            app=app,
+                            intent=intent,
+                            result_status="success",
+                            records=token_usage,
+                            calls=self._get_llm_calls(
+                                task_cls,
+                                app,
+                                intent,
+                                stage="instruction_generation",
+                            ),
+                        ))
 
+                    final_instructions = original_instructions + new_instructions
                     out = {
                         "_id": "",
                         "date": date.replace("-", ""),
@@ -1578,16 +2171,28 @@ class PlanGenerationPipeline:
                     }
                     output_plans.append(out)
 
-            # 写入结果文件
             with open(self.out_dir / f"generated_plans_{date}.json", 'w', encoding='utf-8') as f:
                 for plan in output_plans:
                     f.write(json.dumps(plan, ensure_ascii=False) + '\n')
-
+        except Exception as e:
+            report_status = "failed"
+            report_error_type = type(e).__name__
+            raise
         finally:
-            # 【关键修改 2】在所有任务跑完后，统一且安全地关闭 aiohttp 连接池
-            if self.llm is not None:
-                await self.llm.close()
-                self.llm = None
+            try:
+                if self.llm is not None:
+                    await self.llm.close()
+                    self.llm = None
+            finally:
+                if count_usage:
+                    self.token_usage_report = self._build_token_usage_report(
+                        started_at=started_at,
+                        intent_records=intent_usage_records,
+                        status=report_status,
+                        error_type=report_error_type,
+                        workflow="instruction_generation",
+                    )
+                    self._write_token_usage_report("instruction_generation_perf_and_token_report.json")
 
     def output_generated_plan(self, count_usage: bool = False):
         """同步入口：对外暴露的接口不变，内部启动一次全局事件循环"""
@@ -1605,6 +2210,7 @@ if __name__ == "__main__":
     parser.add_argument("--app_name", type=str, required=True,
                         help="应用名称，多个用逗号分隔（与 --task_cls 一一对应）")
     parser.add_argument("--intent", type=str, help="指定意图名称（可选）")
+    parser.add_argument("--count_usage", action="store_true", help="统计 LLM Token 用量并输出报告")
     args = parser.parse_args()
 
     task_clses = [t.strip() for t in args.task_cls.split(",") if t.strip()]
@@ -1620,14 +2226,16 @@ if __name__ == "__main__":
             data_file=args.input_file,
             task_cls=task_clses[0],
             app_name=apps[0],
-            intent_name=args.intent
+            intent_name=args.intent,
+            count_usage=args.count_usage,
         )
     else:
         # 多场景：所有场景的意图组统一进入并发池，最大化 LLM 并发利用率
         results = pipeline.run_multi(
             data_file=args.input_file,
             scenarios=list(zip(task_clses, apps)),
-            intent_name=args.intent
+            intent_name=args.intent,
+            count_usage=args.count_usage,
         )
         result = f"[多场景完成] 共生成/复用 {len(results)} 个意图结果"
 
