@@ -586,58 +586,6 @@ def build_confidence_review_prompt(
 Plan 的格式严格为：页面A（动作A）-> 页面B（动作B）-> ...
 
 【评审规则 (Rubric)】
-1. 请对 Plan 中的每一个步骤进行独立评估，并重点关注宏观路径是否出现了“致命错误”。
-2. 致命错误定义：Plan 走入了错误的入口路径。例如：某个设置原本应该从“我的 -> 设置”进入，但 Plan 试图通过“搜索框”去搜索该设置（搜索框常常搜不到底层功能，极易导致任务彻底失败）；或者动作与页面层级严重不符。
-
-请为每个步骤打分 (Score: 0.0 到 1.0)：
-- 1.0 (完美): 动作和页面匹配，入口选择正确，是解决该意图的标准且稳定的路径。
-- 0.5 (瑕疵): 动作勉强可行，但步骤不够精细（例如：一次性跳过了几个层级），或者使用了不太稳定的兜底路径，有一定失败概率。
-- 0.0 (致命): 走错了入口、意图南辕北辙、页面与动作存在明显逻辑断层。
-
-【输出格式】
-请一步步分析，并严格输出如下 JSON 格式内容（不要输出任何额外的 Markdown 代码块外的文字）：
-
-{{
-  "step_analysis": [
-    {{
-      "step_index": 1,
-      "step_content": "首页（点击“我”）",
-      "analysis": "这是进入个人中心的正规入口，逻辑正确。",
-      "score": 1.0
-    }},
-    ...
-  ],
-  "overall_analysis": "宏观来看，该 Plan 是否采用了正确、稳定的路径入口...",
-  "final_prm_confidence": 0.xx 
-}}
-# 注意：final_prm_confidence 不应该是平均分，而应该侧重于“木桶效应”。如果某一步骤得分为 0.0，则最终置信度应当极低（如小于 0.6）。
-"""
-
-
-from typing import List
-
-def build_confidence_review_prompt_with_rubrics(
-        task_cls: str,
-        app: str,
-        intent: str,
-        instructions: List[str],
-        plan_content: str,
-) -> str:
-    """独立评审：对生成的 plan 输出校准后的成功概率置信度（0-1）"""
-    return f"""
-你是一个专业的手机自动化测试专家和 Agent 执行评估师。你的任务是评估一段“手机自动化操作执行计划 (Plan)”的可靠性，判断它是否能真正解决用户的意图。
-
-【输入信息】
-- 任务类型 (Task Class): {task_cls}
-- 任务执行 APP 环境 (APP Environment): {app}
-- 用户核心意图 (Intent): {intent}
-- 用户相关指令集 (Instructions): {instructions}
-- 生成的执行计划 (Plan): {plan_content}
-
-【Plan 格式说明】
-Plan 的格式严格为：页面A（动作A）-> 页面B（动作B）-> ...
-
-【评审规则 (Rubric)】
 请严格按照以下 C1 到 C9 的评估标准，对 Plan 中的每一个步骤以及宏观逻辑进行独立且全面的评估。一旦发现任何一个违规项，该步骤（或整体）将被视为存在“致命错误”。
 
 **C1 适用前提不成立**

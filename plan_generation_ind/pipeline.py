@@ -29,7 +29,7 @@ from .prompt import (
     build_from_scratch_plan_prompt,
     build_plan_diff_prompt,
     build_baseline_plan_selection_prompt,
-    build_confidence_review_prompt, build_confidence_review_prompt_with_rubrics
+    build_confidence_review_prompt
 )
 
 from .schemas import (
@@ -1366,7 +1366,7 @@ class PlanGenerationPipeline:
                 #     f"//轨迹_{idx}: 冗余类型={rp.redundancy_types} | 缺陷诊断={rp.plan_defect_analysis}"
                 #     for idx, rp in enumerate(redundant_patterns_objs, start=1)
                 # )
-                review_prompt = build_confidence_review_prompt_with_rubrics(
+                review_prompt = build_confidence_review_prompt(
                     task_cls=task_cls,
                     app=app,
                     intent=intent,
