@@ -1,4 +1,6 @@
 import typing as t
+import json
+
 PREDEFINED_SCENARIO_CATEGORIES_OLD = [
     {
         "name": "签到类",

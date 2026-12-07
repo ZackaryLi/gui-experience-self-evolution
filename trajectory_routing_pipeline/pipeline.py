@@ -1293,7 +1293,7 @@ class TrajectoryRoutingPipeline:
                 return res
 
             with tqdm(total=len(task_args), desc="Global LLM 命名") as pbar:
-                llm_tasks = [run_and_update(meta, prompt, pbar) for meta, prompt in task_args]
+                llm_tasks = [run_and_update(meta, prompt, pbar) for meta, prompt, _ in task_args]
                 results = await asyncio.gather(*llm_tasks)
 
             # 任务卡解析（方案 3.5）：name/scope/exclusions 三字段；
