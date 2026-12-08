@@ -20,8 +20,8 @@ from plan_generation_ood import (
     RecoveryValueDecision,
     StateConflictError,
 )
-from plan_generation_ood.schemas import content_hash
-from plan_generation_ood.storage import atomic_write_json
+from plan_generation_ood.common.schemas import content_hash
+from plan_generation_ood.common.storage import atomic_write_json
 from test_baseline_analysis import (
     FakeSDK,
     content_response,
@@ -215,7 +215,7 @@ class RecoveryWorkflowTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             workflow = RecoveryWorkflow(directory, **self.real_components(sdk))
             with patch(
-                "plan_generation_ood.memory.StateStore.commit",
+                "plan_generation_ood.workflow.memory.StateStore.commit",
                 side_effect=RuntimeError("模拟 journal 后崩溃"),
             ):
                 with self.assertRaisesRegex(RuntimeError, "模拟 journal 后崩溃"):
@@ -299,7 +299,7 @@ class RecoveryWorkflowTest(unittest.IsolatedAsyncioTestCase):
                 initial_experience_generator=generator,
             )
             with patch(
-                "plan_generation_ood.memory.StateStore.commit",
+                "plan_generation_ood.workflow.memory.StateStore.commit",
                 new=crash_on_manual_commit,
             ):
                 with self.assertRaisesRegex(RuntimeError, "人工分支"):

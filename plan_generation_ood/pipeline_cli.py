@@ -114,7 +114,7 @@ def _build_runner(args: argparse.Namespace):
     """真机 Runner：result_root 缺省挂在 output_dir 下，产物集中管理。"""
     if not args.use_local_runner:
         return None
-    from .local_runner import LocalDeviceRunner, ScriptDeviceTaskApi
+    from .runner.local_runner import LocalDeviceRunner, ScriptDeviceTaskApi
 
     result_root = args.runner_result_root or (
         Path(args.output_dir) / "recovery" / "_shared_runner_results"

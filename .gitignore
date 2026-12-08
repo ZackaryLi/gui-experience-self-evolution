@@ -234,4 +234,4 @@ data/*.db-wal
 
 .idea/
 *.md
-!plan_generation_ood/skills/**/SKILL.md
+!plan_generation_ood/agent/skills/**/SKILL.md

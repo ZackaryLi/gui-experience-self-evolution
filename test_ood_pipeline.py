@@ -11,8 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from plan_generation_ood import OODPipeline, content_hash
-from plan_generation_ood.ood_pipeline import OODPipelineError
-from plan_generation_ood.storage import atomic_write_json
+from plan_generation_ood.workflow.ood_pipeline import OODPipelineError
+from plan_generation_ood.common.storage import atomic_write_json
 from test_intent_orchestrator import (
     CANDIDATE_RECORD,
     KEY,

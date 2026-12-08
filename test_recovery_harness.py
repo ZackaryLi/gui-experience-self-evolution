@@ -285,7 +285,7 @@ class ExperimentExecutorTest(unittest.IsolatedAsyncioTestCase):
             from unittest.mock import patch
 
             with patch(
-                "plan_generation_ood.memory.StateStore.commit",
+                "plan_generation_ood.workflow.memory.StateStore.commit",
                 side_effect=RuntimeError("模拟预算提交前崩溃"),
             ):
                 with self.assertRaisesRegex(RuntimeError, "预算提交前崩溃"):

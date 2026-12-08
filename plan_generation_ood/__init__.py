@@ -1,8 +1,8 @@
-from .baseline import BaselinePlanner, FrozenBaselinePlanError
-from .baseline_analysis import BaselineAnalysisError, BaselineAnalyzer
-from .batch_pipeline import OODBatchValuePipeline
-from .batch_value import BatchRunValueAssessor
-from .config import (
+from .preparation.baseline import BaselinePlanner, FrozenBaselinePlanError
+from .preparation.baseline_analysis import BaselineAnalysisError, BaselineAnalyzer
+from .intake.batch_pipeline import OODBatchValuePipeline
+from .intake.batch_value import BatchRunValueAssessor
+from .common.config import (
     OODBaselineAnalysisConfig,
     OODBaselineConfig,
     OODBatchValueConfig,
@@ -13,22 +13,22 @@ from .config import (
     OODRecoveryValueConfig,
     OODTriageConfig,
 )
-from .embedding import EmbeddingPort
-from .experiments import (
+from .common.embedding import EmbeddingPort
+from .workflow.experiments import (
     ExperimentBudgetExceeded,
     ExperimentExecutionError,
     ExperimentExecutionResult,
     ExperimentExecutor,
     RunnerNotConfiguredError,
 )
-from .experiment_plan import (
+from .workflow.experiment_plan import (
     ExperimentPlan,
     ExperimentPlanChange,
     ExperimentPlanError,
     ExperimentPlanItem,
     ExperimentPlanStatus,
 )
-from .hooks import (
+from .agent.hooks import (
     JsonlAuditHook,
     PostToolUseEvent,
     PreToolUseEvent,
@@ -36,12 +36,12 @@ from .hooks import (
     ToolHookError,
     ToolHookRunner,
 )
-from .initial_experience import (
+from .preparation.initial_experience import (
     InitialExperienceError,
     InitialExperienceGenerator,
     InitialExperienceResult,
 )
-from .memory import (
+from .workflow.memory import (
     ArtifactConflictError,
     ExperimentEvent,
     ExperimentStore,
@@ -55,25 +55,25 @@ from .memory import (
     WorkflowJournal,
     experience_version_id,
 )
-from .pipeline import OODTriagePipeline
-from .patch_generator import (
+from .intake.pipeline import OODTriagePipeline
+from .agent.patch_generator import (
     PatchGenerationError,
     PatchGenerationResult,
     PatchGenerator,
 )
-from .recovery_agent import OODRecoveryAgent
-from .recovery_harness import (
+from .agent.recovery_agent import OODRecoveryAgent
+from .workflow.recovery_harness import (
     RecoveryHarness,
     RecoveryHarnessError,
     RecoveryIterationResult,
     build_experiment_tool_definitions,
 )
-from .recovery_pipeline import (
+from .workflow.recovery_pipeline import (
     FixedPreparationResult,
     RecoveryWorkflow,
     RecoveryWorkflowError,
 )
-from .recovery_schemas import (
+from .agent.recovery_schemas import (
     AgentAction,
     AgentActionType,
     AgentRunResult,
@@ -86,9 +86,9 @@ from .recovery_schemas import (
     ToolCall,
     ToolObservation,
 )
-from .recovery_value import RecoveryValueAssessor, RecoveryValueError
-from .progress import BusinessStageAnalyzer
-from .runner import (
+from .preparation.recovery_value import RecoveryValueAssessor, RecoveryValueError
+from .preparation.progress import BusinessStageAnalyzer
+from .runner.runner import (
     CancelResult,
     DeviceRunner,
     ExecutionStatus,
@@ -98,7 +98,7 @@ from .runner import (
     RunRequest,
     RunResult,
 )
-from .local_runner import (
+from .runner.local_runner import (
     DeviceTaskApi,
     LocalDeviceRunner,
     LocalRunnerConfigError,
@@ -109,7 +109,7 @@ from .local_runner import (
     result_from_dict,
     request_from_dict,
 )
-from .runner_adapter import (
+from .runner.runner_adapter import (
     RunAttemptContext,
     RunnerAdapter,
     RunnerAdapterError,
@@ -118,24 +118,24 @@ from .runner_adapter import (
     TrajectoryAdapter,
     experience_to_plan_text,
 )
-from .intent_orchestrator import (
+from .workflow.intent_orchestrator import (
     IntentOrchestratorError,
     IntentRunReport,
     IterationRecord,
     OODIntentOrchestrator,
 )
-from .ood_pipeline import IntentOutcome, OODPipeline, OODPipelineError, PipelineReport
-from .safety import DefaultPermissionPolicy, ExecutionPermissionPolicy, PermissionPolicy
-from .skills import SkillDocument, SkillLoadError, SkillLoader, SkillMetadata
-from .tools import (
+from .workflow.ood_pipeline import IntentOutcome, OODPipeline, OODPipelineError, PipelineReport
+from .agent.safety import DefaultPermissionPolicy, ExecutionPermissionPolicy, PermissionPolicy
+from .agent.skills import SkillDocument, SkillLoadError, SkillLoader, SkillMetadata
+from .agent.tools import (
     ToolDefinition,
     ToolOperation,
     ToolRegistry,
     ToolValidationError,
     build_default_tool_registry,
 )
-from .verdict import AttemptVerdictAnalyzer
-from .schemas import (
+from .preparation.verdict import AttemptVerdictAnalyzer
+from .common.schemas import (
     AttemptAnalysis,
     AttemptRequest,
     AttemptResult,

@@ -22,7 +22,7 @@ from plan_generation_ood import (
     RunnerAdapter,
     RunAttemptContext,
 )
-from plan_generation_ood.local_runner import (
+from plan_generation_ood.runner.local_runner import (
     LocalDeviceRunner,
     LocalRunnerConfigError,
     RunnerClosedError,
@@ -32,8 +32,8 @@ from plan_generation_ood.local_runner import (
     result_from_dict,
     request_from_dict,
 )
-from plan_generation_ood.runner import RUNNER_SCHEMA_VERSION
-from plan_generation_ood.schemas import AttemptRequest
+from plan_generation_ood.runner.runner import RUNNER_SCHEMA_VERSION
+from plan_generation_ood.common.schemas import AttemptRequest
 
 
 class FakeDeviceError(Exception):

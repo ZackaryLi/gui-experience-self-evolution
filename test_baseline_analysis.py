@@ -20,7 +20,7 @@ from plan_generation_ood import (
     OODBaselineAnalysisConfig,
     SkillLoader,
 )
-from plan_generation_ood.schemas import content_hash
+from plan_generation_ood.common.schemas import content_hash
 
 
 class FakeSDK:

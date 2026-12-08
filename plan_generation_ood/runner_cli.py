@@ -22,8 +22,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from .local_runner import LocalDeviceRunner, ScriptDeviceTaskApi
-from .runner import RUNNER_SCHEMA_VERSION, ExperienceMode, RunRequest
+from .runner.local_runner import LocalDeviceRunner, ScriptDeviceTaskApi
+from .runner.runner import RUNNER_SCHEMA_VERSION, ExperienceMode, RunRequest
 
 DEFAULT_RESULT_ROOT = "runner_smoke_results"
 

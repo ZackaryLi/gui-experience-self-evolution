@@ -22,8 +22,8 @@ from plan_generation_ood import (
     RecoveryState,
     content_hash,
 )
-from plan_generation_ood.intent_orchestrator import IntentOrchestratorError
-from plan_generation_ood.storage import append_jsonl, atomic_write_json
+from plan_generation_ood.workflow.intent_orchestrator import IntentOrchestratorError
+from plan_generation_ood.common.storage import append_jsonl, atomic_write_json
 from test_baseline_analysis import content_response, verdict_payload
 from test_initial_experience import make_assessment
 from test_patch_generator import FakeSDK
