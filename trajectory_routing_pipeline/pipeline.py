@@ -31,7 +31,14 @@ from .instruction_pattern_recognition import (
     build_batch_scenario_classify_prompt, build_batch_intent_recognition_prompt,
     parse_task_card_response
 )
-from .verdict import build_trajectory_text, build_batch_verdict_prompt, resolve_task_completed, get_sorted_steps
+from .verdict import (
+    build_trajectory_text,
+    build_batch_verdict_prompt,
+    resolve_task_completed,
+    validate_and_normalize_verdict,
+    get_sorted_steps,
+)
+
 from .intent_gating import BandedGatingConfig, gate_cluster_pair, merge_gated_clusters
 
 LOG_FILE = "run.log"
@@ -1617,9 +1624,10 @@ class TrajectoryRoutingPipeline:
         t_verdict_start = time.perf_counter()  # <--- 【耗时统计】子计时 3：Verdict 判定开始
         # Verdict 阶段失败率监控：区分 LLM 基础设施失败（待重试）与业务解析失败
         verdict_monitor = {
-            "llm_failed_batches": 0,      # 运行内重试后仍失败的批次数
-            "llm_failed_trajs": 0,        # 因基础设施失败未判定的轨迹数
-            "parse_failed_trajs": 0,      # LLM 已响应但输出不合法的轨迹数（业务解析失败）
+            "llm_failed_batches": 0,  # 运行内重试后仍失败的批次数
+            "llm_failed_trajs": 0,  # 因基础设施失败未判定的轨迹数
+            "parse_failed_trajs": 0,  # LLM 已响应但输出不合法/字段冲突的轨迹数（业务解析失败）
+            "normalized_warn_trajs": 0,  # 触发分类编码纠偏或告警的轨迹数
             "total_batches": 0,
         }
         if verdict_candidates:
@@ -1662,8 +1670,7 @@ class TrajectoryRoutingPipeline:
                     session_id = traj.get("sessionid", "unknown")
                     verdict = traj.get('verdict', {})
 
-                    # 显式三态判定：task_completed 只信任真正的布尔值，无法确定时按
-                    # 解析失败处理，严禁默认当作成功（详见 resolve_task_completed 注释）
+                    # 1. 先做显式三态与双字段冲突守门，严禁冲突或不明状态默认当作成功
                     task_completed, invalid_reason = resolve_task_completed(verdict)
 
                     if invalid_reason is not None:
@@ -1671,6 +1678,14 @@ class TrajectoryRoutingPipeline:
                         verdict_monitor["parse_failed_trajs"] += 1
                         await write_queue.put(("parse_failed", traj))
                         continue
+
+                    # 2. 合法结果再做防幻觉清洗、父子编码自动纠偏，并写回 traj['verdict']
+                    normalized_verdict, warnings = validate_and_normalize_verdict(verdict)
+                    if normalized_verdict is not None:
+                        traj["verdict"] = normalized_verdict
+                    if warnings:
+                        verdict_monitor["normalized_warn_trajs"] += 1
+                        self.log(f"⚠️ [Verdict 规范化告警] sessionid={session_id}: {warnings}")
 
                     if task_completed is False:
                         failure_traj = await self._process_ood_trajectory(traj)
@@ -1695,7 +1710,8 @@ class TrajectoryRoutingPipeline:
             f"📊 Verdict 阶段监控 -> 总批次: {verdict_monitor['total_batches']} | "
             f"LLM 基础设施失败批次: {verdict_monitor['llm_failed_batches']}"
             f"（轨迹 {verdict_monitor['llm_failed_trajs']} 条，待下次运行重试）| "
-            f"业务解析失败: {verdict_monitor['parse_failed_trajs']} 条"
+            f"业务解析失败: {verdict_monitor['parse_failed_trajs']} 条 | "
+            f"规范化纠偏告警: {verdict_monitor['normalized_warn_trajs']} 条"
         )
 
         # =========================================================================
@@ -2318,7 +2334,6 @@ class TrajectoryRoutingPipeline:
                 else:
                     ind_count += 1
 
-        self.log(f"意图级再分流完成：IND {ind_count} 条 / OOD {ood_count} 条")
         self.log(f"意图级再分流完成：IND {ind_count} 条 / OOD {ood_count} 条")
 
     def run(self, input_file_path: str | Path | t.List[str|Path]):
