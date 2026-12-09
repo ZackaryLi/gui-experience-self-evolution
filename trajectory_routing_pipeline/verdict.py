@@ -2,7 +2,7 @@ import re
 import typing as t
 
 # ==========================================
-# 1. LLM 友好型失败归因分类体系（基于轨迹可观测证据）
+# 1. LLM 友好型失败归因分类体系（单一数据源）
 # ==========================================
 
 TAXONOMY_SCHEMA: t.Dict[str, t.Dict[str, t.Any]] = {
@@ -76,59 +76,125 @@ TAXONOMY_DESC: str = _build_taxonomy_desc()
 
 
 # ==========================================
-# 2. 判定结果安全解析
+# 2. 判定结果安全解析与后处理校验
 # ==========================================
 
 def resolve_task_completed(verdict: t.Any) -> t.Tuple[t.Optional[bool], t.Optional[str]]:
     """
-    显式解析 verdict 中的 task_completed 完成状态，只信任真正的布尔值。
+    显式解析 verdict 中的 task_completed 完成状态，校验布尔值与 completion_status 的一致性。
 
     返回 (task_completed, invalid_reason)：
-    - task_completed 为 True/False 时 invalid_reason 为 None，可直接用于 IND/OOD 分流；
-    - 无法确定时 task_completed 为 None，invalid_reason 说明原因。调用方应按解析失败处理，
-      严禁默认当作成功——否则未完成判定的轨迹会误入 success_trajectories，污染 IND 经验池。
-
-    背景：旧写法 verdict.get('task_completed', "None") == "None" 只能拦住"键缺失"的情况；
-    若 LLM 输出 JSON null（解析为 Python None），会绕过该校验，并因 "None is False"
-    不成立而落入 success 分支，导致完成状态不明的轨迹被当作成功。
+    - task_completed 为 True/False 且无冲突时，invalid_reason 为 None，可直接用于 IND/OOD 分流；
+    - 无法确定或字段自相矛盾时，task_completed 为 None，invalid_reason 说明原因。
+      调用方应按解析失败/重试处理，严禁默认当作成功。
     """
     if not isinstance(verdict, dict):
         return None, f"verdict 结构异常（类型: {type(verdict).__name__}）"
 
     task_completed = verdict.get("task_completed")
+    status_text = str(verdict.get("completion_status", "")).strip().lower()
+
     if isinstance(task_completed, bool):
+        # 交叉校验：拦截 task_completed 与 completion_status 自相矛盾的脏数据
+        if status_text in {"completed", "failed", "uncertain"}:
+            if task_completed is True and status_text != "completed":
+                return None, f"字段冲突：task_completed=True 但 completion_status={status_text!r}"
+            if task_completed is False and status_text != "failed":
+                return None, f"字段冲突：task_completed=False 但 completion_status={status_text!r}"
         return task_completed, None
 
-    # 非布尔时尝试从 completion_status 文本兜底恢复，
-    # 避免 LLM 漏输出布尔字段导致整批轨迹直接报废
-    status_text = str(verdict.get("completion_status", "")).strip().lower()
+    # 非布尔时尝试从 completion_status 文本兜底恢复
     if status_text == "completed":
         return True, None
     if status_text == "failed":
         return False, None
     if status_text == "uncertain":
-        # LLM 明确判定"无法确定完成状态"：合法结果但不可用于 IND/OOD 分流
         return None, "verdict 判定为 uncertain，完成状态无法确定"
 
     return None, f"verdict 缺少合法的 task_completed 布尔值（实际值: {task_completed!r}）"
 
 
+def validate_and_normalize_verdict(
+    verdict: t.Any,
+) -> t.Tuple[t.Optional[t.Dict[str, t.Any]], t.List[str]]:
+    """
+    对单条 LLM 判定结果做规范化与防幻觉纠偏，返回 (normalized_verdict, warnings)。
+    - 自动校验 task_completed 与 completion_status 一致性；
+    - 任务成功时强制清空失败归因字段；
+    - 任务失败时拦截体系外编码，并基于合法子类自动纠偏父类编码。
+    """
+    if not isinstance(verdict, dict):
+        return None, [f"verdict 结构异常（类型: {type(verdict).__name__}）"]
+
+    normalized = dict(verdict)
+    warnings: t.List[str] = []
+
+    task_completed, invalid_reason = resolve_task_completed(normalized)
+    if invalid_reason is not None:
+        warnings.append(invalid_reason)
+    normalized["task_completed"] = task_completed
+
+    # 规范化 is_cross_app 布尔字段
+    if not isinstance(normalized.get("is_cross_app"), bool):
+        normalized["is_cross_app"] = False
+
+    if task_completed is True:
+        normalized["completion_status"] = "completed"
+        normalized["failure_analysis"] = ""
+        normalized["primary_failure_parent_category"] = ""
+        normalized["primary_failure_subcategory"] = ""
+        normalized["secondary_failure_parent_categories"] = []
+        normalized["secondary_failure_subcategories"] = []
+        return normalized, warnings
+
+    if task_completed is False:
+        normalized["completion_status"] = "failed"
+
+        # 1. 主失败类别校验与自动纠偏
+        raw_parent = str(normalized.get("primary_failure_parent_category", "")).strip().upper()
+        raw_sub = str(normalized.get("primary_failure_subcategory", "")).strip().upper()
+
+        if raw_sub in SUBCATEGORY_NAME:
+            expected_parent = raw_sub[0]
+            if raw_parent and raw_parent != expected_parent:
+                warnings.append(f"主分类父子不匹配（{raw_parent}/{raw_sub}），已自动纠偏父类为 {expected_parent}")
+            normalized["primary_failure_parent_category"] = expected_parent
+            normalized["primary_failure_subcategory"] = raw_sub
+        else:
+            if raw_sub:
+                warnings.append(f"非法主失败子类编码: {raw_sub!r}，已清空")
+            normalized["primary_failure_subcategory"] = ""
+            if raw_parent in CATEGORY_NAME:
+                normalized["primary_failure_parent_category"] = raw_parent
+            else:
+                if raw_parent:
+                    warnings.append(f"非法主失败父类编码: {raw_parent!r}，已清空")
+                normalized["primary_failure_parent_category"] = ""
+
+        # 2. 次失败类别过滤非法编码、去重，并由合法子类派生父类
+        raw_sec_subs = normalized.get("secondary_failure_subcategories")
+        valid_sec_subs: t.List[str] = []
+        if isinstance(raw_sec_subs, list):
+            for item in raw_sec_subs:
+                code = str(item).strip().upper()
+                if code in SUBCATEGORY_NAME:
+                    if code != normalized["primary_failure_subcategory"] and code not in valid_sec_subs:
+                        valid_sec_subs.append(code)
+                elif code:
+                    warnings.append(f"忽略非法次失败子类编码: {code!r}")
+
+        valid_sec_parents = list(dict.fromkeys(code[0] for code in valid_sec_subs))
+        normalized["secondary_failure_subcategories"] = valid_sec_subs
+        normalized["secondary_failure_parent_categories"] = valid_sec_parents
+
+    return normalized, warnings
+
+
 # ==========================================
-# 3. 批量评估 Prompt 构建
+# 3. 批量评估 Prompt 构建（支持 Prefix Caching 拆分）
 # ==========================================
 
-def build_batch_verdict_prompt(trajectories: t.List[t.Dict[str, str]]) -> str:
-    """
-    构建用于批量轨迹判定的 Prompt。
-    输入 trajectories 格式示例: [{"id": "traj_001", "trajectory_text": "..."}, ...]
-    """
-    trajectories_parts = [
-        f"====================\n[轨迹 ID: {item['id']}]\n====================\n{item['trajectory_text']}"
-        for item in trajectories
-    ]
-    trajectories_str = "\n\n".join(trajectories_parts)
-
-    prompt = f"""
+VERDICT_SYSTEM_PROMPT: str = f"""
 你是 GUI Agent 执行轨迹任务完成判定与失败诊断专家。你需要批量分析多条 GUI Agent 执行轨迹。
 
 对于提供的**每一条轨迹**，你需要严格依据轨迹文本中可观测到的证据，独立判断它是否完成了用户原始任务，并对失败轨迹进行根因归类。
@@ -172,26 +238,53 @@ def build_batch_verdict_prompt(trajectories: t.List[t.Dict[str, str]]) -> str:
     "confidence": 0.92
   }}
 ]
-
-====================
-三、待判定的批量轨迹
-====================
-以下是需要你判定的多条轨迹。请务必为每一个 ID 输出对应的结果。
-
-{trajectories_str}
 """.strip()
-    return prompt
+
+
+def build_batch_verdict_user_prompt(trajectories: t.List[t.Dict[str, str]]) -> str:
+    """
+    仅构建批量轨迹的 User Prompt（可与 VERDICT_SYSTEM_PROMPT 配合使用以命中 API Prefix Caching）。
+    """
+    traj_ids = [str(item["id"]) for item in trajectories]
+    trajectories_parts = [
+        f"====================\n[轨迹 ID: {item['id']}]\n====================\n{item['trajectory_text']}"
+        for item in trajectories
+    ]
+    trajectories_str = "\n\n".join(trajectories_parts)
+
+    return (
+        "====================\n"
+        "三、待判定的批量轨迹\n"
+        "====================\n"
+        f"本次共需判定 {len(trajectories)} 条轨迹（ID 列表: {traj_ids}）。"
+        f"请严格为每一个 ID 输出对应的判定对象，确保输出 JSON 数组长度等于 {len(trajectories)}。\n\n"
+        f"{trajectories_str}"
+    )
+
+
+def build_batch_verdict_prompt(trajectories: t.List[t.Dict[str, str]]) -> str:
+    """
+    构建单条完整 Prompt（向下兼容非 system/user 拆分调用）。
+    输入 trajectories 格式示例: [{"id": "traj_001", "trajectory_text": "..."}, ...]
+    """
+    return f"{VERDICT_SYSTEM_PROMPT}\n\n{build_batch_verdict_user_prompt(trajectories)}"
 
 
 # ==========================================
-# 4. 轨迹提取与文本化
+# 4. 轨迹提取与文本化（Token 压缩 + 防爆窗）
 # ==========================================
+
+_STEP_KEY_PATTERN = re.compile(r"step_?(\d+)", re.IGNORECASE)
+
 
 def get_sorted_steps(trajectory: t.Dict[str, t.Any]) -> t.List[t.Dict[str, t.Any]]:
     step_items = []
     for k, v in trajectory.items():
-        if re.fullmatch(r"step\d+", k) and isinstance(v, dict):
-            step_num = int(k[4:])
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        match = _STEP_KEY_PATTERN.fullmatch(k)
+        if match:
+            step_num = int(match.group(1))
             step_items.append((step_num, v))
 
     step_items.sort(key=lambda x: x[0])
@@ -202,48 +295,69 @@ def get_sorted_steps(trajectory: t.Dict[str, t.Any]) -> t.List[t.Dict[str, t.Any
     ]
 
 
+def _truncate_text(text: str, max_chars: t.Optional[int]) -> str:
+    if max_chars is not None and max_chars > 0 and len(text) > max_chars:
+        return f"{text[:max_chars]}...[已截断]"
+    return text
+
+
+def _clean_field(value: t.Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    return "" if text.lower() == "none" else text
+
+
 def build_trajectory_text(
     trajectory: t.Dict[str, t.Any],
     max_steps: t.Optional[int] = 80,
     head_keep_steps: int = 20,
+    max_field_chars: t.Optional[int] = 500,
 ) -> str:
-    app = trajectory.get("app", "")
-    instruction = trajectory.get("instruction", "")
+    app = _clean_field(trajectory.get("app"))
+    instruction = _clean_field(trajectory.get("instruction"))
+    finish_reason = _clean_field(trajectory.get("finish_reason"))
     steps = get_sorted_steps(trajectory)
 
-    header_lines = [
-        f"app: {app}",
-        f"instruction: {instruction}",
-        "",
-        "轨迹如下：",
-    ]
-
-    # 1. 格式化所有非空步骤
+    # 1. 格式化所有非空步骤，跳过空值/None 字段以节省 Token，并对超长单字段做截断保护
     blocks: t.List[t.Tuple[int, str]] = []
     for step in steps:
-        action = str(step.get("action", "")).strip()
-        thought = str(step.get("thought", "")).strip()
-        role = str(step.get("role", "")).strip()
-        manager_action = str(step.get("manager_action", "None")).strip()
-        action_purpose = str(step.get("actionPurpose", "")).strip()
+        action = _clean_field(step.get("action"))
+        thought = _clean_field(step.get("thought"))
+        action_purpose = _clean_field(step.get("actionPurpose"))
+        manager_action = _clean_field(step.get("manager_action"))
+        role = _clean_field(step.get("role"))
 
         # 过滤完全空的无效 step
         if not action and not thought and not action_purpose:
             continue
 
         step_num = step["step_num"]
-        step_lines = [
-            f"[step{step_num}]",
-            f"manager_action={manager_action}",
-            f"thought={thought}",
-            f"action={action}",
-            f"action_purpose={action_purpose}",
-            f"role={role}",
-        ]
+        step_lines = [f"[step{step_num}]"]
+        if manager_action:
+            step_lines.append(f"manager_action={_truncate_text(manager_action, max_field_chars)}")
+        if thought:
+            step_lines.append(f"thought={_truncate_text(thought, max_field_chars)}")
+        if action:
+            step_lines.append(f"action={_truncate_text(action, max_field_chars)}")
+        if action_purpose:
+            step_lines.append(f"action_purpose={_truncate_text(action_purpose, max_field_chars)}")
+        if role:
+            step_lines.append(f"role={role}")
+
         blocks.append((step_num, "\n".join(step_lines)))
 
+    header_lines = [
+        f"app: {app}",
+        f"instruction: {instruction}",
+        f"total_steps: {len(blocks)}",
+    ]
+    if finish_reason:
+        header_lines.append(f"finish_reason: {finish_reason}")
+    header_lines.extend(["", "轨迹如下："])
+
     # 2. 超长轨迹保留头部摘要 + 完整尾部，确保最终状态与收尾动作不被截断
-    if max_steps is not None and len(blocks) > max_steps:
+    if max_steps is not None and max_steps > 0 and len(blocks) > max_steps:
         n_head = max(0, min(head_keep_steps, max_steps))
         n_tail = max(0, max_steps - n_head)
         head_blocks = blocks[:n_head]
