@@ -113,36 +113,68 @@ def _truncate_instruction(instruction: str, limit: int = 12) -> str:
     return text[:limit].strip() if text else ""
 
 
-def build_bypass_cluster_name(item: dict, fallback_label: str) -> str:
-    """单成员簇的旁路命名（层 B 降级链）。
+# 簇名来源标记（旁路命名的簇不经过 LLM 精修，名字是字段拼接的临时产物）：
+# 下游/复审机制凭此字段识别"待精修簇名"——P3 候选池晋升复审时优先
+# 对 name_source=concatenated 的簇触发 LLM 重命名
+NAME_SOURCE_LLM = "llm_naming"          # 多成员簇 LLM 命名（精修名）
+NAME_SOURCE_CONCAT = "concatenated"     # 旁路字段拼接（临时名，待精修）
 
-    优先级：specific_target > core_action+specific_target > core_intent
+
+def normalize_cluster_name(name: str) -> str:
+    """簇名规范化：中文短语中空白无语义，统一剔除（治"查询 账单"字面分裂）。
+
+    与 get_normalized_key 同哲学：全角转半角、转小写、剔除全部空白与
+    装饰性分隔符。所有簇名产生出口统一过此函数，保证"查询 账单"与
+    "查询账单"从源头归一。
+    """
+    if not name:
+        return name
+    s = ''.join(chr(ord(c) - 65248) if 65281 <= ord(c) <= 65374 else c for c in name)
+    s = s.lower()
+    s = re.sub(r'[\s　·・\-—_/\\]+', '', s)
+    return s.strip() or name
+
+
+def build_bypass_cluster_name(item: dict, fallback_label: str) -> t.Tuple[str, str]:
+    """单成员簇的旁路命名（层 B 降级链），返回 (簇名, 名源标记)。
+
+    优先级：core_action+specific_target 连写 > specific_target > core_intent
     → 全部候选泛化时降级为原始指令截断 → 指令也不可用时回退占位名。
+
+    两处口径修正：
+    - 拼接候选改为无空格连写 f"{action}{target}"——与 core_intent 的
+      连写口径及 build_composite_text 对齐（方案 D），根治"查询 账单"
+      空格分裂的源头；拼接（"查询账单"）优先于裸 target（"账单"），
+      与 core_intent 口径一致且信息量更高。
+    - 返回名源标记 NAME_SOURCE_CONCAT：旁路命名的簇不经过 LLM 精修，
+      名字是字段拼接的临时产物，下游凭此识别"待精修簇名"。
+
+    所有候选均过 normalize_cluster_name 归一化。
     """
     action = str(item.get("core_action", "") or "").strip()
     target = str(item.get("target", "") or "").strip()
     intent = str(item.get("intent", "") or "").strip()
 
     candidates = []
+    if action and target:
+        candidates.append(f"{action}{target}")
     if target:
         candidates.append(target)
-    if action and target:
-        candidates.append(f"{action} {target}")
     if intent:
         candidates.append(intent)
 
     for cand in candidates:
         if cand and not _is_generic_name(cand):
-            return cand
+            return normalize_cluster_name(cand), NAME_SOURCE_CONCAT
 
     # 全部候选泛化 → 指令截断兜底
     instruction = _truncate_instruction(str(item.get("instruction", "") or ""))
     if instruction:
-        return instruction
+        return normalize_cluster_name(instruction), NAME_SOURCE_CONCAT
     # 指令不可用：取最长候选（有具体信息总比占位名强）
     if candidates:
-        return max(candidates, key=len)
-    return fallback_label
+        return normalize_cluster_name(max(candidates, key=len)), NAME_SOURCE_CONCAT
+    return fallback_label, NAME_SOURCE_CONCAT
 
 # ============================================================================
 # 阶段二预处理正则预编译（STAGE2_PREPROCESS_PERF_PLAN 改进 1+2）
@@ -1231,6 +1263,10 @@ class TrajectoryRoutingPipeline:
         summary_dict = defaultdict(lambda: defaultdict(dict))
         # 任务卡元信息（方案 3.5）：(scenario, app, c_id) -> {scope, exclusions}
         cluster_card_meta: t.Dict[tuple, dict] = {}
+        # 簇名来源标记：(scenario, app, c_id) -> llm_naming / concatenated
+        # 旁路命名的簇（成员太少不经过 LLM 精修）标记 concatenated，
+        # 落盘供下游/复审识别"待精修簇名"（如 P3 晋升复审优先重命名）
+        cluster_name_source: t.Dict[tuple, str] = {}
 
         for scenario, apps in grouped_data.items():
             for app, items in apps.items():
@@ -1243,9 +1279,11 @@ class TrajectoryRoutingPipeline:
                 for c_id, group_items in cluster_groups.items():
                     if len(group_items) == 1:
                         # 层 B：旁路不再透传 core_intent（最泛字段），改走降级链
-                        # target > action+target > intent > 指令截断
-                        summary_dict[scenario][app][c_id] = build_bypass_cluster_name(
+                        # action+target 连写 > target > intent > 指令截断
+                        name, src = build_bypass_cluster_name(
                             group_items[0]['item'], f"类别 {c_id}")
+                        summary_dict[scenario][app][c_id] = name
+                        cluster_name_source[(scenario, app, c_id)] = src
                         continue
 
                     g_indices = [it['global_index'] for it in group_items]
@@ -1265,12 +1303,16 @@ class TrajectoryRoutingPipeline:
                         continue
                     if len(unique_sampled) == 1:
                         # 层 B：采样短语唯一且非泛化 → 保持透传（现行为不变）；
-                        # 泛化（如"执行指定任务"）→ 用成员字段降级链逐个尝试
+                        # 泛化（如"执行指定任务"）→ 用成员字段降级链逐个尝试。
+                        # 透传名也过归一化（core_intent 理论上无空格，但历史
+                        # 产物/提取异常可能带空白——出口统一归一）
                         if not _is_generic_name(unique_sampled[0]):
-                            summary_dict[scenario][app][c_id] = unique_sampled[0]
+                            summary_dict[scenario][app][c_id] = normalize_cluster_name(unique_sampled[0])
                             continue
-                        summary_dict[scenario][app][c_id] = build_bypass_cluster_name(
+                        name, src = build_bypass_cluster_name(
                             group_items[0]['item'], f"类别 {c_id}")
+                        summary_dict[scenario][app][c_id] = name
+                        cluster_name_source[(scenario, app, c_id)] = src
                         continue
 
                     intents_str = "\n".join([f"- {txt}" for txt in unique_sampled])
@@ -1329,7 +1371,8 @@ class TrajectoryRoutingPipeline:
 
                 card = parse_task_card_response(res)
                 if card is not None and card.get("self_check", True) and not _is_generic_name(card["name"]):
-                    summary_dict[scenario][app][c_id] = card["name"]
+                    summary_dict[scenario][app][c_id] = normalize_cluster_name(card["name"])
+                    cluster_name_source[(scenario, app, c_id)] = NAME_SOURCE_LLM
                     # scope/exclusions 附加到簇元信息，随轻量缓存落盘，
                     # 供 3.4 裁决参考 / 下游经验生成划界 / Plan Recall 过滤
                     cluster_card_meta[(scenario, app, c_id)] = {
@@ -1339,8 +1382,10 @@ class TrajectoryRoutingPipeline:
                 elif card is not None:
                     # 层 C 否决命中（self_check=false 或占位词漏网）：
                     # 丢弃 LLM 名，走层 B 降级链（成员字段 > 指令截断）
-                    summary_dict[scenario][app][c_id] = build_bypass_cluster_name(
+                    name, src = build_bypass_cluster_name(
                         group_items[0]['item'], f"类别 {c_id}")
+                    summary_dict[scenario][app][c_id] = name
+                    cluster_name_source[(scenario, app, c_id)] = src
                 else:
                     # 回退：按纯文本名称清洗（兼容 LLM 未按 JSON 输出的场景）。
                     # 【紧急修复】LLM 偶发返回只剩引号/空白的退化响应——strip+引号
@@ -1351,10 +1396,14 @@ class TrajectoryRoutingPipeline:
                     clean_name = cleaned_lines[0].strip() if cleaned_lines else ""
                     # 纯文本回退名同样过泛化否决
                     if clean_name and not _is_generic_name(clean_name):
-                        summary_dict[scenario][app][c_id] = clean_name
+                        summary_dict[scenario][app][c_id] = normalize_cluster_name(clean_name)
+                        # 纯文本回退仍是 LLM 输出（非 JSON），语义上是 LLM 精修名
+                        cluster_name_source[(scenario, app, c_id)] = NAME_SOURCE_LLM
                     else:
-                        summary_dict[scenario][app][c_id] = build_bypass_cluster_name(
+                        name, src = build_bypass_cluster_name(
                             group_items[0]['item'], f"类别 {c_id}")
+                        summary_dict[scenario][app][c_id] = name
+                        cluster_name_source[(scenario, app, c_id)] = src
 
         self._set_wall_time("stage1_2_cluster_llm_naming", time.perf_counter() - t_naming_start)
 
@@ -1383,6 +1432,11 @@ class TrajectoryRoutingPipeline:
                         new_c_id = old_c_id
                         item['cluster_label'] = int(new_c_id)
                         item['intent_cluster_name'] = summary_dict[scenario][app].get(new_c_id, f"类别 {new_c_id}")
+                        # 簇名来源标记随条目落盘（llm_naming / concatenated）：
+                        # concatenated = 旁路拼接临时名，未经 LLM 精修，下游/
+                        # 复审凭此识别待精修簇名；缺失字段（旧产物）视为未知
+                        item['cluster_name_source'] = cluster_name_source.get(
+                            (scenario, app, new_c_id), "unknown")
                         # 任务卡元信息随簇标签回写（方案 3.5）：合并后的簇继承主簇的任务卡
                         card = cluster_card_meta.get((scenario, app, new_c_id))
                         if card:
