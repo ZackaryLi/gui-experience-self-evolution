@@ -163,22 +163,27 @@ _TRAJECTORY_STEP_PATTERN = re.compile(
 
 
 def build_composite_text(item: dict) -> str:
-    """拼接向量文本（方案 3.2a）：core_action + target + attributes。
+    """聚类主度量文本（方案 D：表征与命名解耦）。
 
-    target 里的判别信息（昵称 vs 个性签名）是区分近邻任务的主信号，
-    必须进聚类主度量的向量；attributes 参与文本但不参与分字段门控。
-    旧缓存条目缺结构化字段时回退 core_intent（方案 3.2 旧缓存兼容规则），
-    保证旧数据在新代码下仍可聚类。
+    只拼任务身份 core_action + specific_target（无空格连写，与 core_intent
+    口径一致——同时根治"查询账单"vs"查询 账单"的空格分裂）。
+    attributes（实例词）与 qualifiers（限定词）一律不拼——限定词携带
+    "同一任务的参数变体"语义（本月/历史/按销量排序），拼入向量会把
+    同任务各拉一方、0.87 过分割阈值从分布带中间切过（真机"查询账单"
+    族被切多簇的根因）。对任务身份贡献为零的信号，正确权重就是零。
+
+    命名信息不因此丢失：attributes/qualifiers/原始指令仍全量进入
+    簇级 LLM 命名的输入（见命名段的 naming 输入组装），由 LLM 按
+    "任务级限定保留、实例级限定抽象"规则决定名字精度——每个环节
+    用各自需要的输入，而非共用一份拼接文本。
+
+    旧缓存条目缺结构化字段时回退 core_intent（3.2 旧缓存兼容规则）。
     """
     action = str(item.get("core_action", "") or "").strip()
     target = str(item.get("target", "") or "").strip()
-    attrs = item.get("attributes")
-    attr_str = ""
-    if isinstance(attrs, list):
-        attr_str = " ".join(str(a).strip() for a in attrs if str(a).strip())
     if not (action or target):
         return str(item.get("intent", "") or "").strip()
-    return f"{action} {target} {attr_str}".strip()
+    return f"{action}{target}".strip()
 
 def _process_cluster_worker_backup(local_X):
     """
@@ -957,6 +962,7 @@ class TrajectoryRoutingPipeline:
             item["core_action"] = extracted.get("core_action", "")
             item["target"] = extracted.get("target", "")
             item["attributes"] = extracted.get("attributes", [])
+            item["qualifiers"] = extracted.get("qualifiers", [])
             item["task_fingerprint"] = extracted.get("task_fingerprint", "")
             # 复合任务标记（方案 A）：回写 is_compound/sub_intents，
             # 供 3.3 门控绕过自动合并（复合-非复合对转 LLM 裁决）
@@ -1275,7 +1281,16 @@ class TrajectoryRoutingPipeline:
                         for it in group_items
                         if (it['item'].get('instruction') or '').strip()
                     ))[:8]
-                    prompt = build_intent_summary_prompt(intents_str, instruction_samples)
+                    # 方案 D：attributes（实例词）与 qualifiers（限定词）虽已退出
+                    # 聚类度量，但命名需要它们——LLM 依据"任务级限定保留、
+                    # 实例级限定抽象"规则决定名字精度，输入不丢信息
+                    member_fields = []
+                    for it in group_items:
+                        member_fields.append({
+                            "attributes": it['item'].get('attributes') or [],
+                            "qualifiers": it['item'].get('qualifiers') or [],
+                        })
+                    prompt = build_intent_summary_prompt(intents_str, instruction_samples, member_fields)
                     # 层 C：成员引用随任务入队——LLM 命名不合格时调用方需要
                     # 成员字段走层 B 降级链
                     task_args.append(((scenario, app, c_id), prompt, group_items))
@@ -1830,6 +1845,13 @@ class TrajectoryRoutingPipeline:
                     traj_ref['attributes'] = [str(a).strip() for a in raw_attrs if str(a).strip()]
                 else:
                     traj_ref['attributes'] = []
+                # qualifiers（限定属性）：全量落盘供命名/下游消费，
+                # 不进聚类主度量（方案 D）
+                raw_quals = item.get("qualifiers")
+                if isinstance(raw_quals, list):
+                    traj_ref['qualifiers'] = [str(q).strip() for q in raw_quals if str(q).strip()]
+                else:
+                    traj_ref['qualifiers'] = []
 
         if count_usage:
             return batch_data, token_usage

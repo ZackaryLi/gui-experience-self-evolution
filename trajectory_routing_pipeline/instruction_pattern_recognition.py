@@ -442,12 +442,21 @@ def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]
     return prompt.strip()
 
 
-def build_intent_summary_prompt(intents_str: str, instruction_samples: t.Optional[t.List[str]] = None):
-    """任务卡式簇命名（方案 3.5）：name + scope + exclusions 三字段输出。
+def build_intent_summary_prompt(
+        intents_str: str,
+        instruction_samples: t.Optional[t.List[str]] = None,
+        member_fields: t.Optional[t.List[t.Dict[str, t.List[str]]]] = None,
+):
+    """任务卡式簇命名（方案 3.5 + 方案 D）：name + scope + exclusions 三字段输出。
 
-    输入在 intent 短语之外补充原始 instruction 样本——簇内混任务时
-    intent 短语已被抽象压平，原始指令是 LLM 判断"这个簇到底在做什么"的
-    保真依据。exclusions（排他边界）一举三得：辅助 3.4 合并裁决、
+    输入三层信息（方案 D：表征与命名解耦——attributes/qualifiers 已退出
+    聚类度量，但命名需要它们决定名字精度）：
+    - intents_str：意图短语采样（任务身份轴）
+    - instruction_samples：原始指令采样（保真依据）
+    - member_fields：成员的 attributes（实例词）/ qualifiers（限定词），
+      LLM 依据"任务级限定保留、实例级限定抽象"规则做命名取舍
+
+    exclusions（排他边界）一举三得：辅助 3.4 合并裁决、
     给下游经验生成划定适用域、给 Plan Recall 提供召回过滤条件。
     """
     samples_block = ""
@@ -456,6 +465,28 @@ def build_intent_summary_prompt(intents_str: str, instruction_samples: t.Optiona
         samples_block = f"""
 # 原始用户指令采样（比意图短语更保真，命名时以此为准）：
 {lines}
+"""
+
+    fields_block = ""
+    if member_fields:
+        attr_lines, qual_lines = [], []
+        for mf in member_fields:
+            for a in (mf.get("attributes") or []):
+                if str(a).strip():
+                    attr_lines.append(str(a).strip())
+            for q in (mf.get("qualifiers") or []):
+                if str(q).strip():
+                    qual_lines.append(str(q).strip())
+        # 去重保序（簇成员共现的限定词是"任务级"的强信号）
+        uniq_attrs = list(dict.fromkeys(attr_lines))[:15]
+        uniq_quals = list(dict.fromkeys(qual_lines))[:15]
+        if uniq_attrs or uniq_quals:
+            attr_str = "、".join(uniq_attrs) if uniq_attrs else "（无）"
+            qual_str = "、".join(uniq_quals) if uniq_quals else "（无）"
+            fields_block = f"""
+# 簇成员字段信息（命名精度取舍的参考输入）
+- 实例词（attributes，个人化的具体对象）：{attr_str}
+- 限定词（qualifiers，时间/排序/规格等修饰条件）：{qual_str}
 """
 
     return f"""
@@ -474,6 +505,19 @@ def build_intent_summary_prompt(intents_str: str, instruction_samples: t.Optiona
    "操作什么对象"、"完成什么业务"。答不出的名字（如"执行指定任务"、
    "查询相关信息"）一律不合格，必须从输入样本中提取具体词汇重新命名。
 
+# 命名精度取舍规则（核心法则：任务级保留，实例级抽象）
+name 的精度画在两者之间，判据是"**该限定是否对所有用户构成同一个任务**"：
+- **任务级限定 → 保留**：多个簇成员共有的限定信息，且任何用户都可能提出
+  同一需求。例："账单日查询"与"账单明细浏览"操作路径不同，是**两个任务**——
+  簇内成员普遍查询账单日时，name 应为"查询账单日"而非泛化成"查询账单"。
+- **实例级限定 → 抽象**：只属于某个人某次的个人化具体值（店铺名、商品名、
+  联系人名、具体金额、具体地址），必须抽象掉。
+  例："查泡泡玛特官方旗舰店的商品价格" → name 是"查询商品价格"
+  （"泡泡玛特旗舰店"是实例，抽象；"价格"是任务级信息，保留）。
+- 中间地带判定：**操作路径/经验方案因它不同的保留，操作路径不变只是参数
+  变化的抽象掉**。"按销量排序搜商品"与"搜商品"路径不同 → "销量排序"
+  任务级保留；"查本月账单"与"查历史账单"路径相同 → 时间限定抽象掉。
+
 # 严格命名规范与 C9 防范（防过度泛化）
 1. **结构要求**：name 遵循 `[核心动词] + [业务域(必含)] + [核心客体/页面]` 的结构——业务域是任务的身份证，绝不可抽象掉。
 2. **保留特异性特征（核心法则/防 C9 过宽）**：
@@ -482,13 +526,20 @@ def build_intent_summary_prompt(intents_str: str, instruction_samples: t.Optiona
 3. **排噪要求**：剥离具体的 App 名称（如淘宝、抖音、微信等）、时间状语（如今天、每日）、平台任务术语以及无意义的口语。
 4. **自检要求**：输出前自查 name 是否包含具体业务对象，并在 self_check 中如实报告——self_check 为 false 的输出将被系统丢弃并降级处理。
 
-# 命名正反例（严格对齐硬性否决规则）
+# 命名正反例（严格对齐否决规则与精度取舍规则）
 - 输入样本为"完成易班每日学习任务/做一下易班的课程打卡"时：
   ✗ 错误："执行指定任务"、"执行指定业务操作"（占位词+读不出业务）
-  ✓ 正确："执行易班学习打卡"
+  ✓ 正确："执行易班学习打卡"（"易班"是任务级业务域，保留）
 - 输入样本为"查询我的订单到哪了/看看快递物流状态"时：
   ✗ 错误："查询相关信息"、"查询指定内容"
-  ✓ 正确："查询订单物流状态"
+  ✓ 正确："查询订单物流状态"（"物流状态"是任务级信息，保留）
+- 输入样本为"查一下泡泡玛特旗舰店的盲盒价格"（实例词=泡泡玛特旗舰店、盲盒）时：
+  ✗ 错误："查询指定信息"、"查询内容"（占位词）
+  ✗ 错误："查询泡泡玛特盲盒价格"（实例未抽象，对其他用户不可用）
+  ✓ 正确："查询商品价格"（实例级抽象，任务级保留）
+- 输入样本为"看看这个月花呗的账单日是几号"（限定词=本月；qualifiers 共现为账单日）时：
+  ✗ 错误："查询信息"（过度抽象）
+  ✓ 正确："查询账单日"（"账单日"任务级保留；"本月"时间限定抽象掉）
 
 # 输出格式
 {{
@@ -500,7 +551,7 @@ def build_intent_summary_prompt(intents_str: str, instruction_samples: t.Optiona
 
 # 意图短语样本：
 {intents_str}
-{samples_block}
+{samples_block}{fields_block}
 """
 
 
