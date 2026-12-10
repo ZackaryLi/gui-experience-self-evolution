@@ -329,14 +329,17 @@ def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]
 2. **specific_target**：按 GUI 交互路径遵循“**抽实例，留品类**”原则：
    - **必须抽象（具体实例 → 业务品类）**：将专有名词抽象为品类，原词移入 `attributes`。例：深睡重力眼罩→`商品`，生椰拿铁→`饮品`，张三→`联系人`，北京→`地点`，年度总结.pdf→`文档`。
    - **禁止再抽象（抽象终点）**：业务品类（`商品/订单/攻略/笔记/视频/课程/题目/表单/快递/机票/优惠券/图片/文件/账单`）及专属页面/设置项（`昵称/个人简介/系统音量/深色模式/账号/收货地址/评论`）必须保留。
-3. **attributes**：收纳被抽象掉的具体实例词，以及所有筛选、修饰、约束条件，不得遗漏。
-4. **task_fingerprint**：按固定模板 `在{{业务功能页}}中{{core_action}}{{specific_target}}以{{目的}}` 生成一行短语。
+3. **attributes**：**仅**收纳被抽象掉的具体实例词（原词本身，如`深睡重力眼罩/生椰拿铁/张三/年度总结.pdf`）。
+   **禁止**收纳任何时间、排序、规格、数量、状态、方式类的修饰条件——那些一律进 `qualifiers`。
+4. **qualifiers**：收纳所有筛选、修饰、时序、约束条件（如`按销量排序/大杯/少冰/不加糖/配送至公司/本月/最近三个月/已完成`），不得遗漏。
+   它们是“同一任务的参数变体”，只作下游参考，不参与任务身份判定。
+5. **task_fingerprint**：按固定模板 `在{{业务功能页}}中{{core_action}}{{specific_target}}以{{目的}}` 生成一行短语。
    - 不含具体 App 名；页面取必经功能页（如`电商搜索页`、`个人资料编辑页`），禁止泛称`App内`。
-5. **is_compound & sub_intents**：
+6. **is_compound & sub_intents**：
    - 仅当指令包含**两个及以上需顺序完成的独立子任务**时，`is_compound=true`，并在 `sub_intents` 中按执行顺序输出标准化子任务短语（允许重复，同样遵守全局红线）。
    - 同一任务的多个参数/修饰词不算复合任务（`is_compound=false`，`sub_intents=[]`）。
    - 复合任务的 `core_action`、`specific_target`、`core_intent` 均按**第一个子任务**汇总。
-6. **core_intent**：由 `core_action` + `specific_target` 拼接而成（若客体已包含该动词，如`每日签到`，直接去重合并）。严禁包含 `attributes` 中的实例、平台或修饰语。
+7. **core_intent**：由 `core_action` + `specific_target` 拼接而成（若客体已包含该动词，如`每日签到`，直接去重合并）。严禁包含 `attributes` 或 `qualifiers` 中的实例、平台或修饰语。
 
 ### 正反例对照
 | 原始指令 | ❌ 错误 | ✅ 正确 |
@@ -356,6 +359,7 @@ def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]
     "core_action": "string",
     "specific_target": "string",
     "attributes": ["string"],
+    "qualifiers": ["string"],
     "task_fingerprint": "string",
     "is_compound": true,
     "sub_intents": ["string"],
@@ -369,7 +373,8 @@ def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]
   {{"id": "ex_1", "instruction": "在抖音中搜索“深睡重力眼罩”，按销量排序。"}},
   {{"id": "ex_2", "instruction": "帮我把个人简介修改为“热爱生活”。"}},
   {{"id": "ex_3", "instruction": "点一杯瑞幸的生椰拿铁，大杯，少冰，不加糖，送到公司。"}},
-  {{"id": "ex_4", "instruction": "打开淘宝App，进入成就中心，完成当前账号的今日打卡。打卡完成后，切换到另一个账号，再次进入成就中心完成今日打卡，最后切回原账号。"}}
+  {{"id": "ex_4", "instruction": "打开淘宝App，进入成就中心，完成当前账号的今日打卡。打卡完成后，切换到另一个账号，再次进入成就中心完成今日打卡，最后切回原账号。"}},
+  {{"id": "ex_5", "instruction": "查一下我这个月的支付宝账单，看看花了多少钱。"}}
 ]
 
 输出：
@@ -378,7 +383,8 @@ def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]
     "id": "ex_1",
     "core_action": "搜索",
     "specific_target": "商品",
-    "attributes": ["深睡重力眼罩", "按销量排序"],
+    "attributes": ["深睡重力眼罩"],
+    "qualifiers": ["按销量排序"],
     "task_fingerprint": "在电商搜索页中搜索商品以筛选目标商品",
     "is_compound": false,
     "sub_intents": [],
@@ -389,6 +395,7 @@ def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]
     "core_action": "修改",
     "specific_target": "个人简介",
     "attributes": ["热爱生活"],
+    "qualifiers": [],
     "task_fingerprint": "在个人资料编辑页中修改个人简介以更新资料信息",
     "is_compound": false,
     "sub_intents": [],
@@ -398,7 +405,8 @@ def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]
     "id": "ex_3",
     "core_action": "购买",
     "specific_target": "饮品",
-    "attributes": ["生椰拿铁", "大杯", "少冰", "不加糖", "配送至公司"],
+    "attributes": ["生椰拿铁"],
+    "qualifiers": ["大杯", "少冰", "不加糖", "配送至公司"],
     "task_fingerprint": "在外卖点单页中购买饮品以完成下单",
     "is_compound": false,
     "sub_intents": [],
@@ -408,11 +416,23 @@ def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]
     "id": "ex_4",
     "core_action": "签到",
     "specific_target": "每日签到",
-    "attributes": ["成就中心", "多账号"],
+    "attributes": [],
+    "qualifiers": ["成就中心", "多账号"],
     "task_fingerprint": "在成就中心页中签到以获取多账号奖励",
     "is_compound": true,
     "sub_intents": ["每日签到", "切换账号", "每日签到", "切换账号"],
     "core_intent": "每日签到"
+  }},
+  {{
+    "id": "ex_5",
+    "core_action": "查询",
+    "specific_target": "账单",
+    "attributes": [],
+    "qualifiers": ["本月"],
+    "task_fingerprint": "在账单页中查询账单以了解消费情况",
+    "is_compound": false,
+    "sub_intents": [],
+    "core_intent": "查询账单"
   }}
 ]
 
