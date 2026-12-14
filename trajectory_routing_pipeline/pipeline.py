@@ -195,26 +195,31 @@ _TRAJECTORY_STEP_PATTERN = re.compile(
 
 
 def build_composite_text(item: dict) -> str:
-    """聚类主度量文本（方案 D：表征与命名解耦）。
+    """聚类主度量文本：core_intent（任务身份短语）。
 
-    只拼任务身份 core_action + specific_target（无空格连写，与 core_intent
-    口径一致——同时根治"查询账单"vs"查询 账单"的空格分裂）。
-    attributes（实例词）与 qualifiers（限定词）一律不拼——限定词携带
-    "同一任务的参数变体"语义（本月/历史/按销量排序），拼入向量会把
-    同任务各拉一方、0.87 过分割阈值从分布带中间切过（真机"查询账单"
-    族被切多簇的根因）。对任务身份贡献为零的信号，正确权重就是零。
+    【演进记录】三版口径：
+    - v1（旧）：core_intent 直接 embed——但当时的 core_intent 由 LLM 自由
+      生成，措辞漂移导致同任务异表述分开；
+    - v2（方案 D）：f"{action}{target}" 确定性拼接——稳定，但纯机械拼接
+      无语义归一能力，近邻任务（账单 vs 账单日）距离被压得过拢；
+    - v3（当前，用户决策）：切回 core_intent，配合提取 prompt 收紧为
+      "动词归一 + target 忠实转录"（见 instruction_pattern_recognition
+      第 7 条）——LLM 只在动词层做语义归一（"看看/查一下"→"查询"），
+      名词层禁止改写引申；限定词禁止入身份；批内一致性约束 + 提取
+      temperature=0.05。core_intent 兼得语义归一与机械稳定。
 
-    命名信息不因此丢失：attributes/qualifiers/原始指令仍全量进入
-    簇级 LLM 命名的输入（见命名段的 naming 输入组装），由 LLM 按
-    "任务级限定保留、实例级限定抽象"规则决定名字精度——每个环节
-    用各自需要的输入，而非共用一份拼接文本。
+    attributes（实例词）与 qualifiers（限定词）仍一律不进度量（方案 D
+    结论不变）；命名输入仍走独立的 member_fields 通道。
 
-    旧缓存条目缺结构化字段时回退 core_intent（3.2 旧缓存兼容规则）。
+    旧缓存条目缺 core_intent 时回退 action+target 拼接（机械口径），
+    保证旧数据在新代码下仍可聚类。
     """
+    core_intent = str(item.get("intent", "") or "").strip()
+    if core_intent:
+        return core_intent
+    # 回退：core_intent 缺失时机械拼接（与 v2 口径一致）
     action = str(item.get("core_action", "") or "").strip()
     target = str(item.get("target", "") or "").strip()
-    if not (action or target):
-        return str(item.get("intent", "") or "").strip()
     return f"{action}{target}".strip()
 
 def _process_cluster_worker_backup(local_X):
@@ -1820,9 +1825,13 @@ class TrajectoryRoutingPipeline:
         prompt_intent = build_batch_intent_recognition_prompt(inputs)
 
         # 2. 并发执行这两项批处理任务
+        # 提取温度压至 0.05（近乎确定性，保留极微随机性防采样退化）：
+        # core_intent 是下游聚类的 embedding 输入（任务身份短语），
+        # 提取漂移 = 聚类地基漂移，必须压到最低；场景分类是粗粒度
+        # 桶键，同样受益于低温
         res_category, res_intent = await asyncio.gather(
-            self.llm.ainvoke(prompt_category, count_usage=count_usage),
-            self.llm.ainvoke(prompt_intent, count_usage=count_usage)
+            self.llm.ainvoke(prompt_category, temperature=0.05, count_usage=count_usage),
+            self.llm.ainvoke(prompt_intent, temperature=0.05, count_usage=count_usage)
         )
 
         if isinstance(res_category, tuple):

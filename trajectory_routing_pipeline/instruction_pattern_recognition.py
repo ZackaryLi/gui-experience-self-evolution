@@ -339,7 +339,18 @@ def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]
    - 仅当指令包含**两个及以上需顺序完成的独立子任务**时，`is_compound=true`，并在 `sub_intents` 中按执行顺序输出标准化子任务短语（允许重复，同样遵守全局红线）。
    - 同一任务的多个参数/修饰词不算复合任务（`is_compound=false`，`sub_intents=[]`）。
    - 复合任务的 `core_action`、`specific_target`、`core_intent` 均按**第一个子任务**汇总。
-7. **core_intent**：由 `core_action` + `specific_target` 拼接而成（若客体已包含该动词，如`每日签到`，直接去重合并）。严禁包含 `attributes` 或 `qualifiers` 中的实例、平台或修饰语。
+7. **core_intent**（任务身份短语，下游聚类直接以此做 embedding）：
+   由 `core_action` + `specific_target` 构成，生成纪律是"**动词归一 + target 忠实转录**"：
+   - **动词归一**：动词必须用 core_action 的标准动词（“看看/查一下/帮我查”→`查询`），
+     这是唯一允许 LLM 发挥语义归一的地方；
+   - **target 忠实转录**：名词部分必须逐字使用 specific_target，**禁止任何改写、
+     引申或同义替换**（“查快递”的 target 是`快递`就写`查询快递`，禁止写成
+     “查询物流信息”）——名词漂移会直接导致同任务跨批次聚成两簇；
+   - 若 target 已含该动词（如`每日签到`），直接去重合并；
+   - 严禁包含 `attributes` 或 `qualifiers` 中的实例、平台或修饰语——
+     “查本月账单”与“查历史账单”的 core_intent 必须同为`查询账单`；
+   - **批内一致性**：同批次内若多条指令是同一任务的不同表述，
+     必须输出**完全相同**的 core_intent（逐字一致）。
 
 ### 正反例对照
 | 原始指令 | ❌ 错误 | ✅ 正确 |
@@ -350,6 +361,8 @@ def build_batch_intent_recognition_prompt(user_commands: t.List[t.Dict[str, str]
 | 打开易班把今天的课学完并答题 | 执行学习任务 / 执行指定业务学习 | 学习在线课程（复合含`完成课程答题`） |
 | 帮我把这份简历打印出来 | 执行打印任务 / 操作指定文件 | 打印文档 |
 | 给这个视频点个赞并收藏 | 执行视频互动 / 点击指定UI元素 | 点赞视频（复合含`收藏视频`） |
+| 帮我查查这个月的账单 | 查询本月账单 / 查询当月消费 | 查询账单（时间限定不入身份） |
+| 查一下快递到哪了 | 查询物流信息 / 查询指定信息 | 查询快递（target 忠实转录，禁止引申） |
 
 ### 输出格式
 仅输出合法的 JSON 数组，不要包含 Markdown 代码块或任何解释性文本：
