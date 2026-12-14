@@ -3,13 +3,19 @@
 计算生成的 Plan 对某类意图任务成功概率的估计（0-1）。
 
 三层结构：
-  1. 统计信号层：簇规模、步数一致性、缩减潜力、冗余比例、缺陷严重度、基线信号、轨迹一致性
+  1. 统计信号层：簇规模、步数一致性、冗余比例、基线信号、轨迹一致性、
+     路径 margin 信号（选中路径相对最优备选的成功率/步数优势）
   2. LLM 评估层：生成时自评 (initial) + 独立评审 (review)，分歧惩罚
   3. 融合层：final = λ·stat_score + (1-λ)·llm_score
 
+margin 信号（path_success_margin / path_step_margin）的设计红线：
+  - 回答"选中者赢过备选多少"，不回答"对不对"——正确性判定仍归 LLM Rubric；
+  - 合计权重不超过 0.20，绝对量信号仍然主导 stat_score（防"垃圾备选抬高 margin"虚高）；
+  - 退化处理：无量化表 → 信号剔除（回归旧行为）；无备选 → 中性 0.7；
+    全成功意图 → path_success_margin 剔除（成功率恒 1.0 无区分力）。
+
 所有权重均可配置 (ConfidenceConfig)，预留 Calibrator 接口用于未来接入真实执行标签校准。
 """
-import math
 import random
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -28,13 +34,16 @@ def _clip01(x: float) -> float:
 class ConfidenceConfig:
     """置信度计算配置。调整权重即可改变评估侧重点。"""
     # 信号层权重（统计信号 → stat_score，内部自动归一化，不要求和为 1）
+    # margin 设计：path_step_margin 接管原 reduction_potential 的职责（更贴近决策的细粒度版本），
+    # margin 合计 0.20 封顶；path_support_share 暂不引入（待 margin 信号表现验证后再定）
     signal_weights: Dict[str, float] = field(default_factory=lambda: {
         "cluster_size": 0.15,
         "step_consistency": 0.20,
-        "reduction_potential": 0.15,
         "redundancy_ratio": 0.20,
         "baseline_signal": 0.10,
         "trajectory_consistency": 0.20,
+        "path_step_margin": 0.10,
+        "path_success_margin": 0.10,
     })
     # LLM 层：llm_score = alpha * initial + (1 - alpha) * review
     alpha: float = 0.3
@@ -91,10 +100,32 @@ def step_consistency_score(step_counts: List[int], minimum_score:float=MINIMUM_S
     return _clip01(score)
 
 
-def reduction_potential_score(potential: float) -> float:
-    """缩减潜力信号：适中偏好（过高说明轨迹分歧大、plan 可能激进）"""
-    peak, width = 0.3, 0.4
-    return _clip01(math.exp(-(((potential - peak) / width) ** 2)))
+def path_success_margin_score(margin_inputs: Optional[Dict[str, Any]]) -> Optional[float]:
+    """成功率 margin 信号：选中路径相对最优备选的平滑成功率优势。
+
+    退化契约（返回 None = 信号剔除，调用方不加入 signals 字典）：
+      - 量化表缺失 / 无备选 → None（不给中性分，回归纯绝对量行为）；
+      - 全成功意图（所有类型成功率恒 1.0）→ None（无区分力的假验证信号必须剔除）。
+    负 margin（选中者成功率劣于备选）深度跌破 0.4，与决策一致性告警联动。
+    """
+    if not margin_inputs:
+        return None
+    if margin_inputs.get("all_success"):
+        return None
+    margin = float(margin_inputs.get("success_margin", 0.0))
+    # margin ∈ [-1, 1]，映射到 0.4 + 0.6·margin 后再截断
+    return _clip01(0.4 + 0.6 * margin)
+
+
+def path_step_margin_score(margin_inputs: Optional[Dict[str, Any]]) -> Optional[float]:
+    """步数 margin 信号：选中路径相对最短备选的有效主干步数优势。
+
+    退化契约同 path_success_margin_score（返回 None = 信号剔除）。
+    """
+    if not margin_inputs:
+        return None
+    margin = float(margin_inputs.get("step_margin", 0.0))
+    return _clip01(0.4 + 0.6 * margin)
 
 
 def redundancy_ratio_score(total_trajectories: int, redundant_count: int) -> float:
@@ -132,15 +163,21 @@ def _action_seq_similarity(actions_a: List[str], actions_b: List[str]) -> float:
 
 
 def trajectory_consistency_score(
-        trajectories: List[TrajectoryRecord], max_pairs: int = 50
+        trajectories: List[TrajectoryRecord], max_pairs: int = 50,
+        seed: int = 42,
 ) -> float:
-    """簇内轨迹一致性：平均 pairwise 动作序列相似度（抽样控制成本）"""
+    """簇内轨迹一致性：平均 pairwise 动作序列相似度（抽样控制成本）。
+
+    带显式种子（独立 Random 实例，不污染全局 random 状态），
+    保证量化表与置信度信号层的快照测试可复现。
+    """
     action_lists = [t.get_actions() for t in trajectories if t.get_actions()]
     if len(action_lists) < 2:
         return 0.5
     pairs = [(i, j) for i in range(len(action_lists)) for j in range(i + 1, len(action_lists))]
     if len(pairs) > max_pairs:
-        pairs = random.sample(pairs, max_pairs)
+        rng = random.Random(seed)
+        pairs = rng.sample(pairs, max_pairs)
     scores = [_action_seq_similarity(action_lists[i], action_lists[j]) for i, j in pairs]
     return _clip01(float(np.mean(scores)))
 
@@ -149,13 +186,19 @@ def compute_stat_score(
         config: ConfidenceConfig,
         total_trajectories: int,
         step_counts: List[int],
-        reduction_potential: float,
         redundant_patterns: List[Any],
         has_baseline: bool,
         diff_improved: Optional[bool],
         trajectories: List[TrajectoryRecord],
+        margin_inputs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[float, Dict[str, float]]:
-    """统计信号层：计算加权统计分，返回 (stat_score, 各信号值 dict)"""
+    """统计信号层：计算加权统计分，返回 (stat_score, 各信号值 dict)
+
+    margin_inputs 来自 path_quantification.compute_path_margins：
+      None / 空 → 两个 margin 信号剔除（量化缺失时回归纯绝对量行为，不注入中性分）；
+      全成功意图 → path_success_margin 剔除（无区分力）。
+    剔除的信号不进 signals 字典，权重和自动按剩余信号归一。
+    """
     redundant_count = sum(
         1 for p in redundant_patterns
         if getattr(p, "redundancy_types", None) or getattr(p, "redundant_steps", None)
@@ -165,8 +208,6 @@ def compute_stat_score(
         "cluster_size": cluster_size_score(total_trajectories),
         # 步骤变异系数越小越可靠
         "step_consistency": step_consistency_score(step_counts),
-        # 缩减潜力信号：适中偏好（过高说明轨迹分歧大、plan 可能激进）
-        "reduction_potential": reduction_potential_score(reduction_potential),
         # 冗余信号
         "redundancy_ratio": redundancy_ratio_score(total_trajectories, redundant_count),
         # 有基线且补丁评审通过 → 高分；从零生成 → 中性
@@ -174,6 +215,13 @@ def compute_stat_score(
         # 簇内轨迹一致性：平均 pairwise 动作序列相似度
         "trajectory_consistency": trajectory_consistency_score(trajectories),
     }
+    # margin 信号（可选）：返回 None 表示剔除——不进 signals 字典
+    success_margin_score = path_success_margin_score(margin_inputs)
+    if success_margin_score is not None:
+        signals["path_success_margin"] = success_margin_score
+    step_margin_score = path_step_margin_score(margin_inputs)
+    if step_margin_score is not None:
+        signals["path_step_margin"] = step_margin_score
     wsum = sum(config.signal_weights.get(k, 0.0) for k in signals)
     if wsum <= 0:
         stat_score = float(np.mean(list(signals.values())))

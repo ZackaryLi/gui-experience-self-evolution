@@ -62,9 +62,11 @@ class GoldenPathPattern:
     relevant_trajectories: List[TrajectoryRecord]
 
     def to_json(self) -> Dict[str, Any]:
+        # 遗留缺陷修复：旧实现把 relevant_trajectories 多包一层列表且元素为不可序列化的
+        # TrajectoryRecord 对象，JSON 落盘必然报错；改为输出轨迹 id 列表
         return {
             "golden_path": self.golden_path,
-            "relevant_trajectories": [self.relevant_trajectories],
+            "relevant_trajectory_ids": [t.trajectory_id for t in self.relevant_trajectories],
         }
 
 

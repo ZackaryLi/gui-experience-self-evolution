@@ -50,6 +50,13 @@ from .confidence import (
     NoopCalibrator,
 )
 
+from .path_quantification import (
+    extract_task_status,
+    compute_path_type_quantification,
+    compute_path_margins_for_path,
+    format_quantification_table,
+)
+
 from esi.trajectory_routing_pipeline.pipeline import TrajectoryRoutingPipeline
 
 MAX_LLM_CONCURRENCY = 6
@@ -808,7 +815,9 @@ class PlanGenerationPipeline:
             instruction=raw_data.get("instruction", ""),
             intent_name=sanitize_filename(raw_data.get("intent_cluster_name", "") or raw_data.get("cluster_name", "")),
             steps=steps,
-            task_status="success",
+            # Verdict 接入（P0-1）：路由意图级再分流可能把部分成功意图的失败轨迹一并送入 IND，
+            # 从 verdict.completion_status 提取真实状态；字段缺失时回退 success（兼容旧输入文件）
+            task_status=extract_task_status(raw_data),
             raw_data=raw_data,
             raw_plan=raw_data.get("plan", ""),
         )
@@ -891,18 +900,41 @@ class PlanGenerationPipeline:
                 for item in parsed.get("golden_paths", []):
                     pattern = GoldenPathPattern(
                         golden_path=item.get("golden_path", []),
+                        # 遗留缺陷修复：旧代码读取的 relevant_redundant_trajectory_idx 字段
+                        # 从未出现在 Prompt 输出 Schema 中（relevant_trajectories 恒为空），
+                        # 改为 Schema 实际存在的 candidate_trajectory_idx
                         relevant_trajectories=[
-                            traj_idx_mapping.get(traj_id) for traj_id in
-                            item.get("relevant_redundant_trajectory_idx", [])
-                            if traj_idx_mapping.get(traj_id)
+                            t for t in [traj_idx_mapping.get(item.get("candidate_trajectory_idx"))] if t
                         ]
                     )
                     results.append(pattern)
+
+                # P0-2：全量路径类型分配（量化统计底账）——类型元数据 + 每轨迹显式归属
+                type_meta: Dict[str, Dict[str, Any]] = {}
+                for tp in parsed.get("path_types", []) or []:
+                    type_id = str(tp.get("type_id", "")).strip()
+                    if not type_id:
+                        continue
+                    type_meta[type_id] = {
+                        "label": tp.get("label", ""),
+                        "description": tp.get("description", ""),
+                        "representative_sequence": tp.get("representative_sequence", []) or [],
+                    }
+                assignment: Dict[str, str] = {}
+                for asg in parsed.get("path_type_assignment", []) or []:
+                    traj = traj_idx_mapping.get(asg.get("trajectory_idx"))
+                    type_id = str(asg.get("type_id", "")).strip()
+                    if traj is None or not type_id:
+                        continue
+                    assignment[traj.trajectory_id] = type_id
+
                 output_res = {
                     "optimal_path_type_analysis": parsed.get("optimal_path_type_analysis", ""),
                     "representative_optimal_trajectory_idx": [traj_idx_mapping.get(traj_id) for traj_id in
                                                               parsed.get("representative_optimal_trajectory_idx", [])],
-                    "golden_paths": results
+                    "golden_paths": results,
+                    "path_types": type_meta,
+                    "path_type_assignment": assignment,
                 }
                 return output_res if not count_usage else (output_res, token_usage)
 
@@ -913,7 +945,8 @@ class PlanGenerationPipeline:
         return {} if not count_usage else ({}, token_usage)
 
     async def identify_golden_path_patterns(
-            self, group: IntentGroup, candidate_golden_paths: List[List[str]], count_usage: bool = False
+            self, group: IntentGroup, candidate_golden_paths: List[List[str]], count_usage: bool = False,
+            quantification_table: str = "",
     ) -> Dict[str, Any] | None:
         task_cls = group.task_cls
         app = group.app
@@ -921,7 +954,7 @@ class PlanGenerationPipeline:
         trajectories = group.trajectories
         token_usage = {}
         retries = 0
-        prompt = build_golden_path_prompt(intent, trajectories, candidate_golden_paths)
+        prompt = build_golden_path_prompt(intent, trajectories, candidate_golden_paths, quantification_table)
 
         while retries < self.max_retries:
             try:
@@ -1071,10 +1104,28 @@ class PlanGenerationPipeline:
             baseline_plan, baseline_plan_usage = baseline_plan
             self._accumulate_token_usage(token_usage, baseline_plan_usage)
 
+        # P0-3：路径类型量化——基于 stage-1 的全量分配表做确定性统计。
+        # 分配表为空（stage-1 彻底失败）时 stats 为空列表，量化表与 margin 均走降级路径，不阻断。
+        path_type_assignment = golden_patterns.get("path_type_assignment", {}) or {}
+        path_type_meta = golden_patterns.get("path_types", {}) or {}
+        try:
+            path_type_stats = compute_path_type_quantification(
+                assignment=path_type_assignment,
+                type_meta=path_type_meta,
+                trajectories=trajs,
+            )
+        except Exception as e:
+            log(f"      -> [{intent}] 路径类型量化计算异常，降级跳过: {e}",
+                self._intent_log_file(task_cls, app, intent))
+            path_type_stats = []
+        path_quantification_table = format_quantification_table(path_type_stats)
+
         golden_path_patterns = [pattern.golden_path for pattern in golden_patterns.get("golden_paths", [])]
         golden_path_pattern_obj = {}
         if len(golden_path_patterns) > 1:
-            golden_path_pattern_obj = await self.identify_golden_path_patterns(group, golden_path_patterns, count_usage)
+            golden_path_pattern_obj = await self.identify_golden_path_patterns(
+                group, golden_path_patterns, count_usage, quantification_table=path_quantification_table
+            )
             if isinstance(golden_path_pattern_obj, tuple):
                 golden_path_pattern_obj, golden_path_obj_usage = golden_path_pattern_obj
                 self._accumulate_token_usage(token_usage, golden_path_obj_usage)
@@ -1087,6 +1138,15 @@ class PlanGenerationPipeline:
             golden_path_pattern = golden_path_patterns[0]
         else:
             golden_path_pattern = []
+
+        # C-5：被选中路径相对最优备选的 margin 输入（供置信度信号层消费）。
+        # 量化缺失 / 无备选 / 全成功意图等情况由 confidence.compute_stat_score 内部剔除信号。
+        try:
+            path_margin_inputs = compute_path_margins_for_path(golden_path_pattern, path_type_stats)
+        except Exception as e:
+            log(f"      -> [{intent}] 路径 margin 计算异常，降级跳过: {e}",
+                self._intent_log_file(task_cls, app, intent))
+            path_margin_inputs = None
 
         redundant_results = await self.identify_redundant_patterns(group, golden_path_pattern, trajs, count_usage)
         if len(redundant_results) == 3:
@@ -1151,6 +1211,13 @@ class PlanGenerationPipeline:
                 } for item in golden_patterns.get("representative_optimal_trajectory_idx", [])
             ],
 
+            # P0-5：全量路径类型的量化统计与 margin 输入（量化表三处消费：
+            # stage-2 决策注入 / 置信度信号层 / 产物审计）
+            "path_type_quantification": [s.to_json() for s in path_type_stats],
+            "path_type_assignment": dict(path_type_assignment),
+            "path_quantification_table": path_quantification_table,
+            "path_margin_inputs": path_margin_inputs,
+
             # stage 2: 选择baseline_plan的过程性输出(包含意图分析，最优plan的推理过程，选出的最优baseline)
             "baseline_plan_content": baseline_plan,
 
@@ -1176,7 +1243,8 @@ class PlanGenerationPipeline:
             golden_path: List[str], vulnerability_summary: str,
             baseline_plan: str | None = None,
             redundant_patterns: List[Dict[str, Any]] | None = None,
-            count_usage: bool = False
+            count_usage: bool = False,
+            margin_inputs: Optional[Dict[str, Any]] = None
     ) -> Optional[EfficientPlan]:
 
         task_cls = group.task_cls
@@ -1280,7 +1348,8 @@ class PlanGenerationPipeline:
                     has_baseline=bool(baseline_plan),
                     redundant_patterns_objs=redundant_patterns_objs,
                     plan_gen_parsed=parsed,
-                    count_usage=count_usage
+                    count_usage=count_usage,
+                    margin_inputs=margin_inputs
                 )
                 self._accumulate_token_usage(token_usage, review_usage)
 
@@ -1308,7 +1377,8 @@ class PlanGenerationPipeline:
             has_baseline: bool,
             redundant_patterns_objs: List[RedundantPattern],
             plan_gen_parsed: Dict[str, Any],
-            count_usage: bool = False
+            count_usage: bool = False,
+            margin_inputs: Optional[Dict[str, Any]] = None
     ) -> Tuple[EfficientPlan, Dict[str, int]]:
         """为 plan 计算置信度：统计信号层 + 双阶段 LLM 评估 + 融合，失败时降级为统计分或 None"""
         intent = group.intent_name
@@ -1329,12 +1399,6 @@ class PlanGenerationPipeline:
 
             # ---- 统计信号层 ----
             step_counts = [t.step_count for t in group.trajectories]
-            avg_steps = sum(step_counts) / len(step_counts) if step_counts else 0
-            min_steps = min(step_counts) if step_counts else 0
-            reduction_potential = (
-                (avg_steps - min_steps) / avg_steps
-                if len(group.trajectories) >= 2 and 0 < min_steps < avg_steps else 0.0
-            )
             diff_improved = None
             if plan.diff_review:
                 di = plan.diff_review.get("is_improved")
@@ -1347,11 +1411,11 @@ class PlanGenerationPipeline:
                 config=self.confidence_config,
                 total_trajectories=len(group.trajectories),
                 step_counts=step_counts,
-                reduction_potential=reduction_potential,
                 redundant_patterns=redundant_patterns_objs,
                 has_baseline=has_baseline,
                 diff_improved=diff_improved,
                 trajectories=group.trajectories,
+                margin_inputs=margin_inputs,
             )
 
             # ---- 阶段 B: 独立评审 ----
@@ -1403,6 +1467,9 @@ class PlanGenerationPipeline:
                 self.confidence_config, stat_score, llm_initial, llm_review
             )
             breakdown["signal_scores"] = {k: round(v, 4) for k, v in signal_scores.items()}
+            # C-6：margin 输入随分解明细落盘（选中类型、备选对比、margin 原始值），保持既有键全部兼容
+            if margin_inputs:
+                breakdown["path_margin_inputs"] = margin_inputs
             if critical_flaws:
                 breakdown["critical_flaws"] = critical_flaws
 
@@ -1443,7 +1510,8 @@ class PlanGenerationPipeline:
             golden_path=redundant_analysis.get("golden_path_pattern", []),
             baseline_plan=redundant_analysis.get("baseline_plan", ""),
             redundant_patterns=redundant_analysis.get("redundant_patterns", []),
-            count_usage=count_usage
+            count_usage=count_usage,
+            margin_inputs=analysis_result.get("path_margin_inputs"),
         )
 
     # =========================
@@ -1498,6 +1566,10 @@ class PlanGenerationPipeline:
         group_result["candidate_golden_path_selection_reason"] = analysis.get("candidate_golden_path_selection_reason", "")
         # 候选的golden_path对应的轨迹
         group_result["candidate_trajectories_of_golden_path"] = analysis.get("candidate_trajectories_of_golden_path", [])
+        # P0-5：路径类型量化产物审计（全量类型统计、分配表、margin 输入）
+        group_result["path_type_quantification"] = analysis.get("path_type_quantification", [])
+        group_result["path_type_assignment"] = analysis.get("path_type_assignment", {})
+        group_result["path_margin_inputs"] = analysis.get("path_margin_inputs")
         # 选择baseline plan的具体信息
         group_result["baseline_plan_content"] = analysis.get("baseline_plan_content", {})
 

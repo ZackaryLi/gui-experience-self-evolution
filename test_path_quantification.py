@@ -1,0 +1,339 @@
+"""路径类型量化模块与置信度 margin 信号的单元测试（P0/P2-2 验收）。
+
+可测试性说明（对应改造计划 〇-2 红线）：
+  plan_generation_ind/__init__.py 会连带导入 pipeline.py，而 pipeline.py 模块级
+  依赖外部 esi 包与 CWD 的 config.json，单测环境不可用。本测试通过预注册一个
+  仅含 __path__ 的 stub 包绕过真实 __init__.py，直接加载被测子模块——
+  这同时验证了"量化模块不依赖 pipeline"的架构约束。
+  仅使用标准库 unittest + 假数据，不访问任何真实服务或配置。
+"""
+import sys
+import types
+import unittest
+from pathlib import Path
+
+# ---- stub 包注册：跳过真实 __init__.py（其导入 pipeline 依赖外部 esi/config.json） ----
+_PKG_DIR = Path(__file__).resolve().parent / "plan_generation_ind"
+if "plan_generation_ind" not in sys.modules:
+    _stub_pkg = types.ModuleType("plan_generation_ind")
+    _stub_pkg.__path__ = [str(_PKG_DIR)]
+    sys.modules["plan_generation_ind"] = _stub_pkg
+
+from plan_generation_ind.path_quantification import (  # noqa: E402
+    PathTypeStats,
+    all_success_intent,
+    compute_path_margins,
+    compute_path_margins_for_path,
+    compute_path_type_quantification,
+    extract_task_status,
+    format_quantification_table,
+    match_chosen_type_id,
+)
+from plan_generation_ind.confidence import (  # noqa: E402
+    ConfidenceConfig,
+    compute_stat_score,
+    path_step_margin_score,
+    path_success_margin_score,
+    trajectory_consistency_score,
+)
+from plan_generation_ind.schemas import GoldenPathPattern, TrajectoryRecord, TrajectoryStep  # noqa: E402
+
+
+def make_traj(tid, actions, status="success"):
+    """构造假轨迹：动作序列 + 完成状态"""
+    steps = [
+        TrajectoryStep(step_num=i + 1, manager_action="", thought="", action=a, role="")
+        for i, a in enumerate(actions)
+    ]
+    return TrajectoryRecord(
+        trajectory_id=tid, task_cls="task", app="app", instruction="instr",
+        intent_name="intent", raw_plan="", steps=steps, task_status=status,
+    )
+
+
+OPTIMAL_ACTIONS = ["首页（点击搜索）", "搜索页（输入关键词）", "结果页（点击目标）"]
+REDUNDANT_A_ACTIONS = ["首页（点击推荐位）", "广告页（点击关闭）", "广告页（返回）",
+                       "首页（点击搜索）", "搜索页（输入关键词）", "结果页（点击目标）"]
+REDUNDANT_B_ACTIONS = ["首页（点击我的）", "我的页（点击设置）", "设置页（返回）",
+                       "首页（点击搜索）", "搜索页（输入关键词）", "结果页（点击目标）"]
+
+
+def build_ten_trajectory_scenario():
+    """用户示例场景：10 条轨迹，4 条最优路径 A、3 条冗余类型 B、3 条冗余类型 C"""
+    trajs = (
+        [make_traj(f"t{i}", OPTIMAL_ACTIONS) for i in range(4)]
+        + [make_traj(f"r{i}", REDUNDANT_A_ACTIONS) for i in range(3)]
+        + [make_traj(f"s{i}", REDUNDANT_B_ACTIONS) for i in range(3)]
+    )
+    assignment = {f"t{i}": "A" for i in range(4)}
+    assignment.update({f"r{i}": "B" for i in range(3)})
+    assignment.update({f"s{i}": "C" for i in range(3)})
+    type_meta = {
+        "A": {"label": "最优路径", "description": "直搜索入口",
+              "representative_sequence": OPTIMAL_ACTIONS},
+        "B": {"label": "冗余-误入推荐广告", "description": "误触推荐位后绕回",
+              "representative_sequence": REDUNDANT_A_ACTIONS},
+        "C": {"label": "冗余-误入我的页", "description": "误入设置后绕回",
+              "representative_sequence": REDUNDANT_B_ACTIONS},
+    }
+    return trajs, assignment, type_meta
+
+
+class TestExtractTaskStatus(unittest.TestCase):
+    """P0-1：Verdict 完成状态提取与向后兼容回退"""
+
+    def test_completed_mapped_to_success(self):
+        self.assertEqual(extract_task_status({"verdict": {"completion_status": "completed"}}), "success")
+        self.assertEqual(extract_task_status({"verdict": {"completion_status": "Finished"}}), "success")
+
+    def test_failed_kept(self):
+        self.assertEqual(extract_task_status({"verdict": {"completion_status": "failed"}}), "failed")
+        self.assertEqual(extract_task_status({"verdict": {"completion_status": "Incomplete"}}), "failed")
+
+    def test_missing_verdict_falls_back(self):
+        self.assertEqual(extract_task_status({}), "success")
+        self.assertEqual(extract_task_status({"verdict": None}), "success")
+        self.assertEqual(extract_task_status({"verdict": "bad-shape"}), "success")
+        self.assertEqual(extract_task_status({"verdict": {"completion_status": ""}}), "success")
+
+    def test_unknown_status_passthrough(self):
+        self.assertEqual(extract_task_status({"verdict": {"completion_status": "partial"}}), "partial")
+
+
+class TestPathTypeQuantification(unittest.TestCase):
+    """P0-3：全量路径类型量化统计"""
+
+    def test_ten_trajectory_scenario_support_counts(self):
+        trajs, assignment, type_meta = build_ten_trajectory_scenario()
+        stats = compute_path_type_quantification(assignment, type_meta, trajs)
+        self.assertEqual(len(stats), 3)
+        by_id = {s.type_id: s for s in stats}
+        self.assertEqual(by_id["A"].support, 4)
+        self.assertEqual(by_id["B"].support, 3)
+        self.assertEqual(by_id["C"].support, 3)
+        # 有效主干步数 = 代表序列长度（〇-6 口径）
+        self.assertEqual(by_id["A"].effective_step_count, 3)
+        self.assertEqual(by_id["B"].effective_step_count, 6)
+        # 原始步数分布 = step_count 统计
+        self.assertEqual(by_id["B"].raw_step_stats["min"], 6)
+        self.assertEqual(by_id["B"].raw_step_stats["max"], 6)
+
+    def test_laplace_smoothed_success_rate(self):
+        trajs, assignment, type_meta = build_ten_trajectory_scenario()
+        # 类型 B 内 3 条中 1 条失败：Laplace = (2+1)/(3+2) = 0.6；全成功类型 = (3+1)/(3+2) = 0.8
+        trajs = [make_traj(t.trajectory_id, REDUNDANT_A_ACTIONS, "failed") if t.trajectory_id == "r0" else t
+                 for t in trajs]
+        stats = {s.type_id: s for s in compute_path_type_quantification(assignment, type_meta, trajs)}
+        self.assertAlmostEqual(stats["B"].success_rate, 0.6)
+        self.assertAlmostEqual(stats["A"].success_rate, (4 + 1) / (4 + 2))
+        self.assertEqual(stats["A"].failed_count, 0)
+        self.assertEqual(stats["B"].failed_count, 1)
+
+    def test_low_support_flag(self):
+        trajs = [make_traj("t0", OPTIMAL_ACTIONS), make_traj("t1", OPTIMAL_ACTIONS)]
+        stats = compute_path_type_quantification({"t0": "A", "t1": "A"},
+                                                  {"A": {"representative_sequence": OPTIMAL_ACTIONS}}, trajs)
+        self.assertEqual(stats[0].support, 2)
+        self.assertTrue(stats[0].low_support)
+
+    def test_failed_truncated_trajectory_goes_to_interrupted_bucket(self):
+        # 失败且序列远短于代表主干 → 计入中断，不参与完整路径统计
+        trajs = [make_traj("t0", OPTIMAL_ACTIONS), make_traj("x0", ["首页（点击搜索）"], "failed")]
+        stats = compute_path_type_quantification(
+            {"t0": "A", "x0": "A"}, {"A": {"representative_sequence": OPTIMAL_ACTIONS}}, trajs)
+        self.assertEqual(stats[0].support, 1)
+        self.assertEqual(stats[0].interrupted_count, 1)
+        self.assertFalse(stats[0].is_interrupted_type)
+
+    def test_interrupted_only_type_marked(self):
+        trajs = [make_traj("x0", ["首页（点击搜索）"], "failed")]
+        stats = compute_path_type_quantification(
+            {"x0": "Z"}, {"Z": {"representative_sequence": OPTIMAL_ACTIONS}}, trajs)
+        self.assertTrue(stats[0].is_interrupted_type)
+        self.assertEqual(stats[0].support, 0)
+
+    def test_empty_assignment_returns_empty(self):
+        trajs, _, _ = build_ten_trajectory_scenario()
+        self.assertEqual(compute_path_type_quantification({}, {}, trajs), [])
+
+    def test_unassigned_trajectories_ignored(self):
+        trajs, assignment, type_meta = build_ten_trajectory_scenario()
+        del assignment["t3"]  # 一条轨迹未分配 → 忽略，不虚构归属
+        stats = {s.type_id: s for s in compute_path_type_quantification(assignment, type_meta, trajs)}
+        self.assertEqual(stats["A"].support, 3)
+
+    def test_reproducibility(self):
+        """P1 验收前置：同一输入重复计算结果完全一致（抽样带固定种子）"""
+        trajs, assignment, type_meta = build_ten_trajectory_scenario()
+        first = compute_path_type_quantification(assignment, type_meta, trajs)
+        second = compute_path_type_quantification(assignment, type_meta, trajs)
+        self.assertEqual([s.to_json() for s in first], [s.to_json() for s in second])
+
+
+class TestQuantificationTable(unittest.TestCase):
+    """量化表渲染与全成功意图的成功率列剔除"""
+
+    def test_all_success_intent_excludes_success_rate_column(self):
+        trajs, assignment, type_meta = build_ten_trajectory_scenario()
+        stats = compute_path_type_quantification(assignment, type_meta, trajs)
+        self.assertTrue(all_success_intent(stats))
+        table = format_quantification_table(stats)
+        self.assertNotIn("平滑成功率", table)
+        self.assertIn("支持数", table)
+
+    def test_mixed_intent_includes_success_rate_column(self):
+        trajs, assignment, type_meta = build_ten_trajectory_scenario()
+        trajs = [make_traj(t.trajectory_id, REDUNDANT_A_ACTIONS, "failed") if t.trajectory_id == "r0" else t
+                 for t in trajs]
+        stats = compute_path_type_quantification(assignment, type_meta, trajs)
+        self.assertFalse(all_success_intent(stats))
+        table = format_quantification_table(stats)
+        self.assertIn("平滑成功率", table)
+
+    def test_empty_stats_placeholder(self):
+        self.assertEqual(format_quantification_table([]), "（无路径类型量化数据）")
+
+
+class TestPathMargins(unittest.TestCase):
+    """C-1/C-2：被选中路径相对最优备选的 margin 计算"""
+
+    @staticmethod
+    def _mixed_stats():
+        """场景：A=4 轨迹全成功、主干 3 步；B=3 轨迹 1 失败、主干 6 步；C=3 轨迹全成功、主干 6 步"""
+        trajs, assignment, type_meta = build_ten_trajectory_scenario()
+        trajs = [make_traj(t.trajectory_id, REDUNDANT_A_ACTIONS, "failed") if t.trajectory_id == "r0" else t
+                 for t in trajs]
+        return compute_path_type_quantification(assignment, type_meta, trajs)
+
+    def test_positive_margins_for_chosen_optimal(self):
+        stats = self._mixed_stats()
+        margins = compute_path_margins(stats, "A")
+        self.assertIsNotNone(margins)
+        # A: (4+1)/(4+2)≈0.833，最优备选 C: (3+1)/(3+2)=0.8 → 成功率优势微小但为正
+        self.assertAlmostEqual(margins["success_margin"], (4 + 1) / 6 - (3 + 1) / 5)
+        # 步数优势：最短备选 6 步 vs 选中 3 步 → (6-3)/6 = 0.5
+        self.assertAlmostEqual(margins["step_margin"], 0.5)
+        self.assertFalse(margins["all_success"])
+        self.assertEqual(margins["num_alternatives"], 2)
+
+    def test_negative_success_margin_detected(self):
+        stats = self._mixed_stats()
+        margins = compute_path_margins(stats, "B")
+        # B 成功率 0.6 低于备选 A 0.833 → 负 margin
+        self.assertLess(margins["success_margin"], 0.0)
+
+    def test_no_alternatives_returns_none(self):
+        trajs = [make_traj("t0", OPTIMAL_ACTIONS), make_traj("t1", OPTIMAL_ACTIONS)]
+        stats = compute_path_type_quantification(
+            {"t0": "A", "t1": "A"}, {"A": {"representative_sequence": OPTIMAL_ACTIONS}}, trajs)
+        self.assertIsNone(compute_path_margins(stats, "A"))
+
+    def test_all_success_flag(self):
+        trajs, assignment, type_meta = build_ten_trajectory_scenario()
+        stats = compute_path_type_quantification(assignment, type_meta, trajs)
+        margins = compute_path_margins(stats, "A")
+        self.assertTrue(margins["all_success"])
+
+    def test_missing_chosen_type_returns_none(self):
+        trajs, assignment, type_meta = build_ten_trajectory_scenario()
+        stats = compute_path_type_quantification(assignment, type_meta, trajs)
+        self.assertIsNone(compute_path_margins(stats, "不存在的类型"))
+        self.assertIsNone(compute_path_margins([], "A"))
+        self.assertIsNone(compute_path_margins(stats, None))
+
+    def test_match_chosen_type_id(self):
+        trajs, assignment, type_meta = build_ten_trajectory_scenario()
+        stats = compute_path_type_quantification(assignment, type_meta, trajs)
+        self.assertEqual(match_chosen_type_id(OPTIMAL_ACTIONS, stats), "A")
+        self.assertEqual(match_chosen_type_id(REDUNDANT_B_ACTIONS, stats), "C")
+        self.assertIsNone(match_chosen_type_id([], stats))
+        # 合并后路径若与各类型代表序列均不同，仍取最相似者
+        merged = OPTIMAL_ACTIONS + ["详情页（确认）"]
+        self.assertEqual(match_chosen_type_id(merged, stats), "A")
+
+    def test_margins_for_path_end_to_end(self):
+        stats = self._mixed_stats()
+        margins = compute_path_margins_for_path(OPTIMAL_ACTIONS, stats)
+        self.assertEqual(margins["chosen_type_id"], "A")
+
+
+class TestConfidenceMarginSignals(unittest.TestCase):
+    """C-1~C-4：margin 信号接入 compute_stat_score 与退化剔除语义"""
+
+    @staticmethod
+    def _group_trajectories():
+        return [make_traj(f"t{i}", OPTIMAL_ACTIONS + [f"补充动作{i}"]) for i in range(6)]
+
+    def test_missing_margin_inputs_excludes_both_signals(self):
+        """量化表缺失 → 两个 margin 信号剔除，不注入中性分（回归旧行为锚点）"""
+        signals_baseline = compute_stat_score(
+            ConfidenceConfig(), 6, [4, 5, 5, 6, 5, 4], [], False, None,
+            self._group_trajectories(), margin_inputs=None,
+        )[1]
+        self.assertNotIn("path_success_margin", signals_baseline)
+        self.assertNotIn("path_step_margin", signals_baseline)
+        self.assertIn("redundancy_ratio", signals_baseline)
+
+    def test_mixed_margin_inputs_include_both_signals(self):
+        margins = {"success_margin": 0.4, "step_margin": 0.2, "all_success": False}
+        signals = compute_stat_score(
+            ConfidenceConfig(), 6, [4, 5, 5, 6, 5, 4], [], False, None,
+            self._group_trajectories(), margin_inputs=margins,
+        )[1]
+        self.assertIn("path_success_margin", signals)
+        self.assertIn("path_step_margin", signals)
+        # margin 0.4/0.2 → 0.4+0.6*margin
+        self.assertAlmostEqual(signals["path_success_margin"], 0.64)
+        self.assertAlmostEqual(signals["path_step_margin"], 0.52)
+
+    def test_all_success_excludes_success_margin_only(self):
+        """全成功意图 → path_success_margin 剔除（无区分力的假验证信号），步数 margin 保留"""
+        margins = {"success_margin": 0.03, "step_margin": 0.4, "all_success": True}
+        signals = compute_stat_score(
+            ConfidenceConfig(), 6, [4, 5, 5, 6, 5, 4], [], False, None,
+            self._group_trajectories(), margin_inputs=margins,
+        )[1]
+        self.assertNotIn("path_success_margin", signals)
+        self.assertIn("path_step_margin", signals)
+
+    def test_negative_success_margin_scores_below_neutral(self):
+        """负 margin（选中者成功率劣于备选）→ 深度跌破 0.4"""
+        margins = {"success_margin": -0.2, "step_margin": 0.0, "all_success": False}
+        self.assertLess(path_success_margin_score(margins), 0.4)
+        self.assertEqual(path_success_margin_score(None), None)
+        self.assertEqual(path_success_margin_score({}), None)
+        self.assertEqual(path_step_margin_score(None), None)
+
+    def test_margin_signals_do_not_dominate_stat_score(self):
+        """红线 5：margin 权重合计不超过 0.20（防'垃圾备选抬高 margin'虚高）"""
+        weights = ConfidenceConfig().signal_weights
+        margin_total = weights.get("path_success_margin", 0) + weights.get("path_step_margin", 0)
+        self.assertLessEqual(margin_total, 0.2)
+        # reduction_potential 已由 path_step_margin 接管，不应再出现在权重表中
+        self.assertNotIn("reduction_potential", weights)
+
+    def test_stat_score_reproducible_with_seed(self):
+        """一致性信号种子化后可复现（P2 快照测试前置）"""
+        trajs = self._group_trajectories()
+        s1 = trajectory_consistency_score(trajs)
+        s2 = trajectory_consistency_score(trajs)
+        self.assertEqual(s1, s2)
+
+
+class TestSchemasFix(unittest.TestCase):
+    """P0-6：GoldenPathPattern.to_json 嵌套缺陷修复"""
+
+    def test_to_json_serializable_ids(self):
+        pattern = GoldenPathPattern(
+            golden_path=["a", "b"],
+            relevant_trajectories=[make_traj("t0", ["a", "b"])],
+        )
+        data = pattern.to_json()
+        self.assertEqual(data["relevant_trajectory_ids"], ["t0"])
+        self.assertEqual(data["golden_path"], ["a", "b"])
+        # 旧缺陷：外层多包一层列表且元素不可序列化
+        self.assertNotIn("relevant_trajectories", data)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -58,6 +58,10 @@ def build_candidate_golden_path_prompt(
     4.2 分析候选最优轨迹的执行过程，若你认为这条轨迹仍然存在冗余操作，你需要分析如何执行才能够去除冗余。
     4.3 若候选最优轨迹在执行最终步骤时，并没有完整地闭环整个任务，你需要分析如何执行才能够将任务完整地闭环，但是你不能虚构任何不靠谱的执行操作！
 5. 根据上述分析，提炼一条**仅含必要主干业务动作且与意图范围一致**的最优执行路径。它应覆盖意图范围内有效轨迹的共同操作结构，而不是逐字覆盖每条具体轨迹；有充分证据的参数变体使用占位符抽象，等价路径选择一条，意图外噪声不得进入路径。该路径必须基于候选最优轨迹总结，在正常适用前提下保持页面流转连贯并完整闭环任务，同时做到简明扼要；将结果输出在 `golden_path` 字段中，禁止在其中输出条件异常处理、无目的等待、无关纯观察或失败探索。
+6. **全量路径类型分配（量化统计底账）**：除提炼最优路径外，你还必须对【成功轨迹列表】中的**每一条**轨迹给出显式的路径类型归属，不得遗漏、不得虚构：
+    6.1 先在 `path_types` 中枚举本簇出现的**所有**执行路径类型（不止最优路径）：最优路径、各类冗余路径、等价路径、参数变体、意图外噪声，以及执行中断（任务未完成、序列不完整）的轨迹类型；每个类型给出 `type_id`（如 "A"、"B"）、`label`、一句话 `description`，以及清洗后的 `representative_sequence`（仅必要主干动作）。
+    6.2 再在 `path_type_assignment` 中为每条轨迹输出一条归属记录：`trajectory_idx`、`type_id`、一句话 `assignment_reason`。仅参数值不同的轨迹必须归入同一类型；不得把同一类轨迹拆散，也不得把语义不同的路径强行归并。
+    6.3 归属将用于下游程序统计各类型的支持数、成功率与步骤数，请确保 `representative_optimal_trajectory_idx` 与 `path_type_assignment` 中的归属相互一致（代表轨迹必须归属其对应的最优类型）。
 
 # 任务要点
 1. 需要注意，一个【任务核心意图】之下，可能存在多种不同的最优路径分支，你需要首先分析是否存在多种不同的成功路径，并按照以下情况(1.1和1.2)进行路径提取：
@@ -82,6 +86,25 @@ def build_candidate_golden_path_prompt(
 {{
   "optimal_path_type_analysis": "（在任务核心意图下，分析<有哪些典型的最优轨迹>的具体过程，注意可能含有多种类型的最优轨迹！简明扼要，不超过50字）",
   "representative_optimal_trajectory_idx": ["轨迹_1"],
+  "path_types": [
+    {{
+      "type_id": "A",
+      "label": "最优路径",
+      "description": "（该类型的一句话特征描述：入口、路线与终点）",
+      "representative_sequence": ["清洗后的主干动作1", "清洗后的主干动作2"]
+    }},
+    {{
+      "type_id": "B",
+      "label": "冗余-误入广告页返回",
+      "description": "（该类型的一句话特征描述）",
+      "representative_sequence": ["清洗后的主干动作1", "..."]
+    }}
+  ],
+  "path_type_assignment": [
+    {{"trajectory_idx": "轨迹_1", "type_id": "A", "assignment_reason": "（一句话：为何归属该类型）"}},
+    {{"trajectory_idx": "轨迹_2", "type_id": "A", "assignment_reason": "（一句话）"}},
+    {{"trajectory_idx": "轨迹_3", "type_id": "B", "assignment_reason": "（一句话）"}}
+  ],
   "golden_paths": [
     {{
         "candidate_trajectory_idx": "轨迹_1",
@@ -95,6 +118,31 @@ def build_candidate_golden_path_prompt(
 {{
   "optimal_path_type_analysis": "（在任务核心意图下，分析<有哪些典型的最优轨迹>的具体过程，注意可能含有多种类型的最优轨迹！简明扼要，不超过50字）",
   "representative_optimal_trajectory_idx": ["轨迹_1", "轨迹_2"],
+  "path_types": [
+    {{
+      "type_id": "A",
+      "label": "最优路径-导航树入口",
+      "description": "（该类型的一句话特征描述）",
+      "representative_sequence": ["清洗后的主干动作1", "清洗后的主干动作2"]
+    }},
+    {{
+      "type_id": "B",
+      "label": "最优路径-搜索框入口",
+      "description": "（该类型的一句话特征描述）",
+      "representative_sequence": ["清洗后的主干动作1", "..."]
+    }},
+    {{
+      "type_id": "C",
+      "label": "参数变体",
+      "description": "（该类型的一句话特征描述）",
+      "representative_sequence": ["清洗后的主干动作1", "..."]
+    }}
+  ],
+  "path_type_assignment": [
+    {{"trajectory_idx": "轨迹_1", "type_id": "A", "assignment_reason": "（一句话：为何归属该类型）"}},
+    {{"trajectory_idx": "轨迹_2", "type_id": "B", "assignment_reason": "（一句话）"}},
+    {{"trajectory_idx": "轨迹_3", "type_id": "C", "assignment_reason": "（一句话）"}}
+  ],
   "golden_paths": [
     {{
         "candidate_trajectory_idx": "轨迹_1",
@@ -111,7 +159,8 @@ def build_candidate_golden_path_prompt(
 """
 
 def build_golden_path_prompt(
-        intent: str, trajectories: List[TrajectoryRecord], golden_paths: List[List[str]]
+        intent: str, trajectories: List[TrajectoryRecord], golden_paths: List[List[str]],
+        quantification_table: str = "",
 ) -> str:
     trajectory_text = _format_path_analysis_trajectories(trajectories)
     return f"""
@@ -139,6 +188,10 @@ def build_golden_path_prompt(
     4.4 若多条路径只是同一操作模板下的参数变体，且成功轨迹证明其页面与动作结构一致，应合并为一条参数化共同主干，例如将主驾、副驾座椅加热抽象为 `<目标座位>`；不得串行执行多个参数值，也不得偏向其中一个具体实例。
 5. 参数化不得越过证据边界：只有主驾成功证据时不得推导副驾、前排或全车能力；意图明确限定主驾等范围时必须保留。操作方向、业务对象和目标状态不属于可泛化参数。无法形成有证据支持的共同主干时，选择与意图最匹配且证据完整的一条路径，不得强行覆盖所有轨迹。
 6. 始终遵循“**意图范围与终点对齐 > 任务目标正确并完整闭环 > 必要页面状态和业务动作完整 > 剔除非主干动作 > 有效主干交互次数最少**”的优先级。最终 `optimal_path` 只能包含必要主干业务动作，在正常适用前提下完整闭环任务，不得虚构任何执行操作。
+7. **结合量化证据论证选择（若提供【路径类型量化表】）**：量化表是程序对簇内全部轨迹路径类型的统计（支持数、平滑成功率、有效主干步数、类型内一致性）。请注意：
+    7.1 量化数据回答的是“每类路径的证据强度与长度”，**不回答“对不对”**——正确性、闭环与主干完整性仍以第 1-6 条语义规则与固定优先级为准。支持数最高的类型可能恰恰包含人人都犯的常见冗余，允许你选择非量化最优的路径。
+    7.2 你的最终选择若不是量化综合占优的路径，必须在 `golden_path_analysis` 中显式引用数字说明理由（例如“类型 A 支持数 6 但含广告页冗余，故选择支持数 4 的类型 B”）；若与量化证据一致，也应简要引用数字佐证。
+    7.3 支持数极少（标注低支持）或类型内一致性低的类型，其量化数字仅供参考，不得作为主要依据。
 
 # 输入数据
 【任务核心意图】：[{intent}]
@@ -149,11 +202,13 @@ def build_golden_path_prompt(
 【候选最优路径列表】：
 {"\n".join([f"//候选最优路径_{idx}: ["+"]->[".join(action)+"]" for idx, action in enumerate(golden_paths, start=1)])}
 
+{("【路径类型量化表】（程序统计，含全部轨迹的路径类型归属）:\n" + quantification_table) if quantification_table else ""}
+
 # 输出格式要求 (Strict JSON)
 你必须严格输出合法的 JSON 格式，绝对不要输出 ```json 或 ``` 这种Markdown代码块标记，也不要包含任何解释性文字。如下是一些合法的输出示例：
 【示例输出】
 {{
-  "golden_path_analysis": "（说明意图范围、参数变体/等价路径/意图外噪声分类及证据，候选路径关系、步骤角色复核、非主干剔除、参数化或路径选择依据及闭环检查）",
+  "golden_path_analysis": "（说明意图范围、参数变体/等价路径/意图外噪声分类及证据，候选路径关系、步骤角色复核、非主干剔除、参数化或路径选择依据、引用量化数字的论证及闭环检查）",
   "optimal_path": ["最优动作1", "最优动作2", "..."]
 }}
 """
