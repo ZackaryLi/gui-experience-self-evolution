@@ -29,6 +29,8 @@ DEFAULT_SAMPLING_SEED = 42
 LOW_SUPPORT_THRESHOLD = 2
 # pairwise 一致性计算的最大抽样对数（控制计算成本）
 MAX_CONSISTENCY_PAIRS = 50
+# 同主干判定阈值：两个类型的代表序列相似度达到该值即视为同一执行路径（margin 竞争集过滤用）
+SAME_BACKBONE_SIMILARITY_THRESHOLD = 0.9
 
 
 def _clip01(x: float) -> float:
@@ -113,6 +115,7 @@ class PathTypeStats:
     intra_consistency: float = 0.5
     low_support: bool = False
     is_interrupted_type: bool = False  # 中断类型：全部成员均为中断轨迹，不参与路径竞争
+    merged_from: List[str] = field(default_factory=list)  # 同主干合并时被并入本类型的原类型 id
 
     def to_json(self) -> Dict[str, Any]:
         return {
@@ -131,7 +134,81 @@ class PathTypeStats:
             "intra_consistency": round(self.intra_consistency, 4),
             "low_support": self.low_support,
             "is_interrupted_type": self.is_interrupted_type,
+            "merged_from": list(self.merged_from),
         }
+
+
+def _merge_duplicate_backbones(
+        assignment: Dict[str, str], type_meta: Dict[str, Dict[str, Any]]
+) -> Tuple[Dict[str, str], Dict[str, Dict[str, Any]], Dict[str, List[str]]]:
+    """清洗后主干完全一致的类型合并为同一类型（确定性防线）。
+
+    真实产物复盘（result.json）发现 LLM 可能把同一清洗后主干按"干净版/带噪版"
+    拆成两个类型（如 最优-搜索入口 support=1 与 冗余-搜索探索 support=4 的代表
+    序列逐字相同），导致选中类型被误标低支持、margin 出现假负值。本函数兜底：
+
+      - 代表序列完全一致（精确元组相等）的类型合并；canonical id 取字典序最小者
+        （确定性，且保证候选溯源映射稳定）；
+      - label/description 取成员轨迹数更多的一方（更能代表该主干），票数相同取
+        canonical 自身（先到先得，因按 id 排序遍历）；
+      - 返回 (重映射后的 assignment, 合并后的 type_meta, canonical -> 被并入 id 列表)。
+    """
+    if not type_meta:
+        return assignment, type_meta, {}
+    seq_to_canon: Dict[Tuple[str, ...], str] = {}
+    remap: Dict[str, str] = {}
+    for tid in sorted(type_meta.keys()):
+        seq = tuple(type_meta[tid].get("representative_sequence") or [])
+        if not seq:
+            continue
+        canon = seq_to_canon.get(seq)
+        if canon is None:
+            seq_to_canon[seq] = tid
+        else:
+            remap[tid] = canon
+    if not remap:
+        return assignment, type_meta, {}
+
+    # 各原类型的成员计数（label 选择依据）
+    counts_orig: Dict[str, int] = {}
+    for t in assignment.values():
+        counts_orig[t] = counts_orig.get(t, 0) + 1
+
+    merged_from: Dict[str, List[str]] = {}
+    new_meta: Dict[str, Dict[str, Any]] = {}
+    best_count: Dict[str, int] = {}
+    for tid in sorted(type_meta.keys()):
+        canonical = remap.get(tid, tid)
+        merged_from.setdefault(canonical, [])
+        if tid != canonical:
+            merged_from[canonical].append(tid)
+        meta = type_meta[tid]
+        if canonical not in new_meta:
+            new_meta[canonical] = dict(meta)
+            best_count[canonical] = counts_orig.get(tid, 0)
+        else:
+            # 成员更多的一方的 label/description 更能代表该主干
+            cnt = counts_orig.get(tid, 0)
+            if cnt > best_count[canonical]:
+                new_meta[canonical]["label"] = meta.get("label", "")
+                new_meta[canonical]["description"] = meta.get("description", "")
+                best_count[canonical] = cnt
+
+    new_assignment = {traj: remap.get(t, t) for traj, t in assignment.items()}
+    merged_map = {c: sorted(ids) for c, ids in merged_from.items() if ids}
+    return new_assignment, new_meta, merged_map
+
+
+def canonical_type_id(type_id: Optional[str], stats_list: List[PathTypeStats]) -> Optional[str]:
+    """把（可能已被同主干合并吞并的）原类型 id 映射为量化表中的 canonical id。"""
+    if type_id is None:
+        return None
+    for stats in stats_list:
+        if stats.type_id == type_id:
+            return type_id
+        if type_id in stats.merged_from:
+            return stats.type_id
+    return type_id
 
 
 def compute_path_type_quantification(
@@ -152,6 +229,9 @@ def compute_path_type_quantification(
     """
     if not assignment or not trajectories:
         return []
+
+    # 同主干合并防线：清洗后代表序列完全一致的类型合并为同一类型
+    assignment, type_meta, merged_map = _merge_duplicate_backbones(assignment, type_meta)
 
     by_type: Dict[str, List[TrajectoryRecord]] = {}
     for traj in trajectories:
@@ -211,6 +291,7 @@ def compute_path_type_quantification(
             intra_consistency=intra_consistency_score(action_lists, seed=seed),
             low_support=(0 < n <= LOW_SUPPORT_THRESHOLD),
             is_interrupted_type=(n == 0 and len(interrupted) > 0),
+            merged_from=merged_map.get(type_id, []),
         )
         stats_list.append(stats)
 
@@ -264,19 +345,75 @@ def format_quantification_table(
     return "\n".join(lines)
 
 
+def resolve_chosen_type_id(
+        golden_path: List[str],
+        stats_list: List[PathTypeStats],
+        candidate_type_ids: Optional[List[Optional[str]]] = None,
+        candidate_paths: Optional[List[List[str]]] = None,
+        llm_chosen_type_id: Optional[str] = None,
+) -> Optional[str]:
+    """A-1：最终提炼路径 → 量化类型的确定性解析。
+
+    真实产物复盘发现文本相似度跨抽象层不可靠（stage-1 代表序列为抽象措辞、
+    最终路径为具体措辞，全类型相似度为 0，旧实现退化为排序取首个）。
+    解析优先级（每级失败逐级下沉）：
+      1. stage-2 LLM 显式声明的 chosen_type_id（引用量化表论证时顺手声明归属）；
+      2. 唯一有效候选的来源轨迹 → 分配表类型（stage-1 自身产物，确定性映射）；
+      3. 最终路径与各候选路径（同一 stage-1 层的具体动作序列）相似度最高者，
+         全零相似度时取首个有效候选（确定性兜底）。
+    无法落到任何一级时返回 None（调用方剔除 margin 信号，不给中性分）。
+    """
+    valid_types = {s.type_id for s in stats_list if not s.is_interrupted_type}
+
+    # 1. LLM 声明（含被合并 id 的 canonical 映射）
+    if llm_chosen_type_id:
+        declared = canonical_type_id(llm_chosen_type_id, stats_list)
+        if declared in valid_types:
+            return declared
+
+    # 2/3. 候选溯源与相似度
+    cand_pairs = []
+    for path, tid in zip(candidate_paths or [], candidate_type_ids or []):
+        canonical = canonical_type_id(tid, stats_list) if tid else None
+        if canonical in valid_types:
+            cand_pairs.append((path, canonical))
+    if not cand_pairs:
+        return None
+    if len(cand_pairs) == 1 or not golden_path:
+        return cand_pairs[0][1]
+
+    best_idx, best_score = 0, -1.0
+    for idx, (path, _) in enumerate(cand_pairs):
+        score = _action_seq_similarity(golden_path, path)
+        if score > best_score:
+            best_score, best_idx = score, idx
+    if best_score <= 0.0:
+        # 全零相似度（措辞漂移过大）：取首个有效候选的溯源类型，仍优于排序盲选
+        return cand_pairs[0][1]
+    return cand_pairs[best_idx][1]
+
+
 def compute_path_margins(
         stats_list: List[PathTypeStats],
         chosen_type_id: Optional[str],
 ) -> Optional[Dict[str, Any]]:
     """计算被选中路径类型相对最优备选的 margin 输入（供置信度信号层消费）。
 
+    竞争集过滤（真实产物复盘引入——备选集被污染会产生假负 margin）：
+      - 零成功类型不构成备选：从未成功的类型（如长探索失败轨迹）不应成为
+        步数标杆，也不应拉低选中者的成功率优势；
+      - 同主干类型不构成备选：与选中类型代表序列相似度达到
+        SAME_BACKBONE_SIMILARITY_THRESHOLD 的是同一执行路径的噪声版本，
+        不是需要赢过的另一条路。
+
     返回 None 的情形（调用方直接剔除 margin 信号，不给中性分）：
-      - 量化表为空 / 选中类型不在表中 / 无完整路径备选。
+      - 量化表为空 / 选中类型不在表中 / 过滤后无有效备选。
 
     返回 dict 的字段：
       success_margin: 选中平滑成功率 - 最优备选平滑成功率（仅非全成功意图时有意义）
       step_margin:    (最短备选有效主干步数 - 选中步数) / 最短备选步数
       all_success:     全成功意图标志（success_margin 无区分力，信号层应剔除）
+      excluded_*:      竞争集过滤计数（审计用）
     """
     if not stats_list or chosen_type_id is None:
         return None
@@ -284,10 +421,22 @@ def compute_path_margins(
     if chosen is None or chosen.is_interrupted_type:
         return None
 
-    competitors = [
-        s for s in stats_list
-        if s.type_id != chosen_type_id and not s.is_interrupted_type and s.support > 0
-    ]
+    competitors: List[PathTypeStats] = []
+    excluded_no_success = 0
+    excluded_same_backbone = 0
+    for s in stats_list:
+        if s.type_id == chosen_type_id or s.is_interrupted_type or s.support <= 0:
+            continue
+        if s.success_count <= 0:
+            excluded_no_success += 1
+            continue
+        if (chosen.representative_sequence and s.representative_sequence
+                and _action_seq_similarity(
+                    chosen.representative_sequence, s.representative_sequence
+                ) >= SAME_BACKBONE_SIMILARITY_THRESHOLD):
+            excluded_same_backbone += 1
+            continue
+        competitors.append(s)
     if not competitors:
         return None
 
@@ -310,6 +459,8 @@ def compute_path_margins(
         "min_alt_effective_steps": min_alt_steps,
         "all_success": all_success,
         "num_alternatives": len(competitors),
+        "excluded_no_success": excluded_no_success,
+        "excluded_same_backbone": excluded_same_backbone,
     }
 
 

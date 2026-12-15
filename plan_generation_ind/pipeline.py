@@ -53,7 +53,9 @@ from .confidence import (
 from .path_quantification import (
     extract_task_status,
     compute_path_type_quantification,
-    compute_path_margins_for_path,
+    compute_path_margins,
+    canonical_type_id,
+    resolve_chosen_type_id,
     format_quantification_table,
 )
 
@@ -978,6 +980,8 @@ class PlanGenerationPipeline:
                 output_res = {
                     "golden_pattern": golden_pattern,
                     "golden_path_analysis": parsed.get("golden_path_analysis", ""),
+                    # A-1：LLM 声明最终路径对应的量化类型（供 margin 计算确定性解析）
+                    "chosen_type_id": str(parsed.get("chosen_type_id", "") or "").strip(),
                 }
                 return output_res if not count_usage else (output_res, token_usage)
             except Exception as e:
@@ -1139,10 +1143,40 @@ class PlanGenerationPipeline:
         else:
             golden_path_pattern = []
 
+        # A-1：选中类型的确定性解析——stage-2 LLM 声明 → 候选来源轨迹溯源 → 候选路径相似度兜底。
+        # 纯文本相似度跨抽象层不可靠（stage-1 抽象措辞 vs 最终路径具体措辞），必须逐级下沉。
+        candidate_type_ids: List[Optional[str]] = []
+        for pattern in golden_patterns.get("golden_paths", []):
+            src_traj = next((t for t in pattern.relevant_trajectories), None)
+            src_type = path_type_assignment.get(src_traj.trajectory_id) if src_traj else None
+            candidate_type_ids.append(
+                canonical_type_id(src_type, path_type_stats) if src_type else None
+            )
+        llm_chosen_type_id = ""
+        if isinstance(golden_path_pattern_obj, dict):
+            llm_chosen_type_id = str(golden_path_pattern_obj.get("chosen_type_id", "") or "").strip()
+
         # C-5：被选中路径相对最优备选的 margin 输入（供置信度信号层消费）。
         # 量化缺失 / 无备选 / 全成功意图等情况由 confidence.compute_stat_score 内部剔除信号。
         try:
-            path_margin_inputs = compute_path_margins_for_path(golden_path_pattern, path_type_stats)
+            chosen_type_id = resolve_chosen_type_id(
+                golden_path_pattern, path_type_stats,
+                candidate_type_ids=candidate_type_ids,
+                candidate_paths=golden_path_patterns,
+                llm_chosen_type_id=llm_chosen_type_id,
+            )
+            path_margin_inputs = (
+                compute_path_margins(path_type_stats, chosen_type_id) if chosen_type_id else None
+            )
+            if chosen_type_id:
+                merged_note = ""
+                chosen_stats = next(
+                    (s for s in path_type_stats if s.type_id == chosen_type_id), None
+                )
+                if chosen_stats and chosen_stats.merged_from:
+                    merged_note = f"（含合并自 {'/'.join(chosen_stats.merged_from)}）"
+                log(f"      -> [{intent}] 路径 margin 选中类型: {chosen_type_id}{merged_note}",
+                    self._intent_log_file(task_cls, app, intent))
         except Exception as e:
             log(f"      -> [{intent}] 路径 margin 计算异常，降级跳过: {e}",
                 self._intent_log_file(task_cls, app, intent))
