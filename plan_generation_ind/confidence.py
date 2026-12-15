@@ -17,6 +17,7 @@ margin 信号（path_success_margin / path_step_margin）的设计红线：
 所有权重均可配置 (ConfidenceConfig)，预留 Calibrator 接口用于未来接入真实执行标签校准。
 """
 import random
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -128,10 +129,26 @@ def path_step_margin_score(margin_inputs: Optional[Dict[str, Any]]) -> Optional[
     return _clip01(0.4 + 0.6 * margin)
 
 
-def redundancy_ratio_score(total_trajectories: int, redundant_count: int) -> float:
-    """冗余比例信号：冗余轨迹占比越低越好"""
+def redundancy_ratio_score(
+        total_trajectories: int, redundant_count: int,
+        total_steps: int = 0, redundant_step_count: Optional[int] = None,
+) -> float:
+    """冗余比例信号：冗余步骤占比越低越好。
+
+    口径（真实产物复盘修订）：优先用**步骤级占比**——冗余诊断标记覆盖的步骤数
+    占簇内总步骤数的比例。旧口径（被标冗余轨迹数/总轨迹数）在"所有轨迹都带
+    或多或少冗余"的真实数据下饱和为 0，把含轻微噪声的最优轨迹与重度探索轨迹
+    一律打满惩罚。步骤级占比能区分"少量噪声"与"重度冗余"。
+
+    无法按步骤计量（redundant_steps 为空或解析不出步数，redundant_step_count=None）
+    时回退旧轨迹级口径。
+    """
     if total_trajectories <= 0:
         return 0.5
+    # 步骤级口径：冗余诊断标记覆盖的步数 / 簇内总步数
+    if total_steps > 0 and redundant_step_count is not None and redundant_step_count >= 0:
+        return _clip01(1.0 - redundant_step_count / total_steps)
+    # 回退：轨迹级口径（被标冗余轨迹数 / 总轨迹数）
     return _clip01(1.0 - redundant_count / total_trajectories)
 
 
@@ -182,6 +199,40 @@ def trajectory_consistency_score(
     return _clip01(float(np.mean(scores)))
 
 
+def _pattern_field(pattern: Any, name: str, default: Any = None) -> Any:
+    """兼容 dataclass 与 dict 两种冗余诊断形态读取字段（后者用于产物 JSON 回放）。"""
+    if isinstance(pattern, dict):
+        return pattern.get(name, default)
+    return getattr(pattern, name, default)
+
+
+def _redundant_step_count(redundant_patterns: List[Any]) -> Optional[int]:
+    """从冗余诊断的 redundant_steps 字段解析被标记覆盖的步骤数（口径：去重步序数）。
+
+    redundant_steps 形如 ["动作1到动作5", "动作9到动作10"] 或 ["动作3"]。
+    只计可解析出步序的部分；无法解析任何步序时返回 None（调用方回退轨迹级口径）。
+    区间与散点先收集步序再去重，避免 "动作1到动作5" 与 "动作3" 重复计数。
+    """
+    covered: set = set()
+    range_re = re.compile(r"动作\s*(\d+)\s*(?:到|至|-|~)\s*动作?\s*(\d+)")
+    single_re = re.compile(r"动作\s*(\d+)")
+    for p in redundant_patterns:
+        steps = _pattern_field(p, "redundant_steps") or []
+        for s in steps:
+            if not isinstance(s, str):
+                continue
+            m = range_re.search(s)
+            if m:
+                lo, hi = int(m.group(1)), int(m.group(2))
+                if lo <= hi:
+                    covered.update(range(lo, hi + 1))
+                    continue
+            m = single_re.search(s)
+            if m:
+                covered.add(int(m.group(1)))
+    return len(covered) if covered else None
+
+
 def compute_stat_score(
         config: ConfidenceConfig,
         total_trajectories: int,
@@ -191,30 +242,50 @@ def compute_stat_score(
         diff_improved: Optional[bool],
         trajectories: List[TrajectoryRecord],
         margin_inputs: Optional[Dict[str, Any]] = None,
+        chosen_intra_consistency: Optional[float] = None,
 ) -> Tuple[float, Dict[str, float]]:
     """统计信号层：计算加权统计分，返回 (stat_score, 各信号值 dict)
 
     margin_inputs 来自 path_quantification.compute_path_margins：
       None / 空 → 两个 margin 信号剔除（量化缺失时回归纯绝对量行为，不注入中性分）；
       全成功意图 → path_success_margin 剔除（无区分力）。
+
+    chosen_intra_consistency（C-1 口径修订）：被选中路径类型的类型内一致性。
+      提供时 trajectory_consistency 信号改用该值——簇级 pairwise 一致性把"路径
+      多样性"当"不可信"，对天然多类型簇系统性压分；选中类型的内部一致性才是
+      "经验依据的轨迹彼此有多稳"的正确口径。簇级值仍写入 breakdown 供参考。
     剔除的信号不进 signals 字典，权重和自动按剩余信号归一。
     """
     redundant_count = sum(
         1 for p in redundant_patterns
-        if getattr(p, "redundancy_types", None) or getattr(p, "redundant_steps", None)
+        if _pattern_field(p, "redundancy_types") or _pattern_field(p, "redundant_steps")
     )
+    # C-2：步骤级冗余口径——冗余诊断标记覆盖的步数 / 簇内总步数；解析不出步数时
+    # redundant_step_count=None，redundancy_ratio_score 内部回退轨迹级口径
+    total_steps = sum(step_counts) if step_counts else 0
+    redundant_step_count = _redundant_step_count(redundant_patterns)
+    if total_steps <= 0:
+        redundant_step_count = None
+
     signals = {
         # 尺寸越大越可靠
         "cluster_size": cluster_size_score(total_trajectories),
         # 步骤变异系数越小越可靠
         "step_consistency": step_consistency_score(step_counts),
-        # 冗余信号
-        "redundancy_ratio": redundancy_ratio_score(total_trajectories, redundant_count),
+        # 冗余信号（步骤级口径优先）
+        "redundancy_ratio": redundancy_ratio_score(
+            total_trajectories, redundant_count,
+            total_steps=total_steps, redundant_step_count=redundant_step_count,
+        ),
         # 有基线且补丁评审通过 → 高分；从零生成 → 中性
         "baseline_signal": baseline_signal_score(has_baseline, diff_improved),
-        # 簇内轨迹一致性：平均 pairwise 动作序列相似度
-        "trajectory_consistency": trajectory_consistency_score(trajectories),
     }
+    cluster_consistency = trajectory_consistency_score(trajectories)
+    # C-1：选中类型的类型内一致性优先；缺失时回退簇级口径（兼容旧调用方）
+    signals["trajectory_consistency"] = (
+        _clip01(chosen_intra_consistency) if chosen_intra_consistency is not None
+        else cluster_consistency
+    )
     # margin 信号（可选）：返回 None 表示剔除——不进 signals 字典
     success_margin_score = path_success_margin_score(margin_inputs)
     if success_margin_score is not None:
@@ -229,6 +300,7 @@ def compute_stat_score(
         stat_score = sum(
             config.signal_weights.get(k, 0.0) * v for k, v in signals.items()
         ) / wsum
+    signals["cluster_consistency_reference"] = round(cluster_consistency, 4)
     return _clip01(stat_score), signals
 
 

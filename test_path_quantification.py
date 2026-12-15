@@ -414,17 +414,20 @@ class TestMarginCompetitorFiltering(unittest.TestCase):
         return stats
 
     def test_zero_success_type_not_step_benchmark(self):
-        # F 类型 3 步且零成功：不得成为步数标杆（旧实现会把 step_margin 打成负值）
+        # F 类型 3 步且零成功：B-2 修订后直接标中断类型，在竞争集入口即被跳过，
+        # 不再成为步数标杆（旧实现会把 step_margin 打成负值）
         stats = self._build(
             chosen_trajs=[make_traj("a0", self.CHOSEN_ACTIONS), make_traj("a1", self.CHOSEN_ACTIONS)],
             alt_trajs=[make_traj("b0", self.ALT_ACTIONS)],
             failed_trajs=[make_traj("f0", self.FAILED_LONG_ACTIONS, "failed")],
         )
+        failed_type = next(s for s in stats if s.type_id == "F")
+        self.assertTrue(failed_type.is_interrupted_type)  # 全失败 → B-2 中断标记
         margins = compute_path_margins(stats, "A")
         self.assertIsNotNone(margins)
         self.assertEqual(margins["min_alt_effective_steps"], 6)  # 用 B 的 6 步而非 F 的 3 步
         self.assertAlmostEqual(margins["step_margin"], (6 - 3) / 6.0)
-        self.assertEqual(margins["excluded_no_success"], 1)
+        self.assertEqual(margins["excluded_no_success"], 0)      # 中断类型入口跳过，不走该计数
 
     def test_same_backbone_type_not_competitor(self):
         # 高相似（≥0.9）但不完全相同的同主干类型：不被合并防线吃掉，但必须从竞争集过滤。
@@ -486,12 +489,14 @@ class TestMarginCompetitorFiltering(unittest.TestCase):
         merged = next(s for s in stats if s.type_id == "A")
         self.assertEqual(merged.support, 5)
         self.assertAlmostEqual(merged.success_rate, (5 + 1) / (5 + 2))
-        # 选中 A：备选只剩 B（D 零成功被过滤）→ margin 均为非负
+        # D 全失败 → B-2 标中断，在竞争集入口跳过；选中 A 的备选只剩 B → margin 均为非负
+        failed_type = next(s for s in stats if s.type_id == "D")
+        self.assertTrue(failed_type.is_interrupted_type)
         margins = compute_path_margins(stats, "A")
         self.assertIsNotNone(margins)
         self.assertGreaterEqual(margins["success_margin"], 0.0)
         self.assertAlmostEqual(margins["step_margin"], 0.0)  # A 4 步 vs B 4 步
-        self.assertEqual(margins["excluded_no_success"], 1)
+        self.assertEqual(margins["num_alternatives"], 1)
 
 
 class TestChosenTypeResolution(unittest.TestCase):
@@ -567,6 +572,122 @@ class TestChosenTypeResolution(unittest.TestCase):
         self.assertIsNone(resolve_chosen_type_id(["x"], stats))
         self.assertIsNone(resolve_chosen_type_id(
             ["x"], stats, candidate_type_ids=[None], candidate_paths=[["y"]]))
+
+
+class TestConfidenceSignalCalibrations(unittest.TestCase):
+    """C-1/C-2/B-2：真实产物复盘的三处统计信号口径修订"""
+
+    # ---------- B-2：全失败类型（长探索形态）标中断 ----------
+
+    def test_all_failed_long_exploration_type_marked_interrupted(self):
+        # 长探索失败：17 步远长于 3 步代表序列（旧判定"短截断"假设拦不住）
+        long_fail = [f"页面{i}（滚动）" for i in range(17)]
+        fail_rep = ["首页（点击搜索）", "搜索页（输入关键词）", "结果页（逐项滚动）"]
+        trajs = (
+            [make_traj("a0", OPTIMAL_ACTIONS), make_traj("a1", OPTIMAL_ACTIONS)]
+            + [make_traj("f0", long_fail, "failed")]
+        )
+        stats = compute_path_type_quantification(
+            {"a0": "A", "a1": "A", "f0": "F"},
+            {"A": {"representative_sequence": OPTIMAL_ACTIONS},
+             "F": {"representative_sequence": fail_rep}},
+            trajs)
+        failed_type = next(s for s in stats if s.type_id == "F")
+        self.assertTrue(failed_type.is_interrupted_type)   # 全失败 → 中断
+        optimal = next(s for s in stats if s.type_id == "A")
+        self.assertFalse(optimal.is_interrupted_type)      # 全成功 → 正常类型
+
+    def test_mixed_success_type_not_interrupted(self):
+        # 部分成功（3 条中 1 失败）→ 正常类型，失败计入 failed_count
+        trajs, assignment, type_meta = build_ten_trajectory_scenario()
+        trajs = [make_traj(t.trajectory_id, REDUNDANT_A_ACTIONS, "failed") if t.trajectory_id == "r0" else t
+                 for t in trajs]
+        stats = {s.type_id: s for s in compute_path_type_quantification(assignment, type_meta, trajs)}
+        self.assertFalse(stats["B"].is_interrupted_type)
+        self.assertEqual(stats["B"].failed_count, 1)
+
+    # ---------- C-1：一致性信号改用选中类型口径 ----------
+
+    def test_chosen_intra_consistency_overrides_cluster_value(self):
+        # 多类型簇：选中类型内部高度一致（0.9），簇级一致性因跨类型差异极低
+        disjoint_actions = ["首页（点击我的）", "我的页（点击设置）", "设置页（返回）"]
+        trajs = [make_traj("t0", OPTIMAL_ACTIONS), make_traj("t1", OPTIMAL_ACTIONS),
+                 make_traj("b0", disjoint_actions)]
+        stats = compute_stat_score(
+            ConfidenceConfig(), 3, [3, 3, 3], [], False, None, trajs,
+            chosen_intra_consistency=0.9,
+        )[1]
+        self.assertAlmostEqual(stats["trajectory_consistency"], 0.9)
+        # 簇级值降为参考字段（与选中类型口径明显区分）
+        self.assertLess(stats["cluster_consistency_reference"], 0.5)
+
+    def test_missing_chosen_consistency_falls_back_to_cluster(self):
+        trajs = [make_traj("t0", OPTIMAL_ACTIONS), make_traj("t1", OPTIMAL_ACTIONS)]
+        signals = compute_stat_score(
+            ConfidenceConfig(), 2, [3, 3], [], False, None, trajs,
+            chosen_intra_consistency=None,
+        )[1]
+        # 未提供 → 回退簇级口径（兼容旧调用方）
+        self.assertAlmostEqual(
+            signals["trajectory_consistency"],
+            trajectory_consistency_score(trajs),
+        )
+        self.assertAlmostEqual(
+            signals["cluster_consistency_reference"],
+            round(trajectory_consistency_score(trajs), 4),
+        )
+
+    # ---------- C-2：冗余比例改步骤级口径 ----------
+
+    @staticmethod
+    def _patterns(redundant_steps):
+        return [{"redundancy_types": ["重复输入"], "redundant_steps": steps}
+                for steps in redundant_steps]
+
+    def test_redundancy_ratio_uses_step_level_when_parseable(self):
+        # 簇 3 条各 6 步（共 18 步），冗余标记覆盖动作1-5 与 动作9-10 → 7/18 步冗余
+        trajs = [make_traj(f"t{i}", [f"页面{j}（动作）" for j in range(6)]) for i in range(3)]
+        signals = compute_stat_score(
+            ConfidenceConfig(), 3, [6, 6, 6], self._patterns([["动作1到动作5", "动作9到动作10"]]),
+            False, None, trajs,
+        )[1]
+        self.assertAlmostEqual(signals["redundancy_ratio"], 1.0 - 7.0 / 18.0)
+
+    def test_redundancy_ratio_overlapping_ranges_deduplicated(self):
+        # "动作1到动作5" 与 "动作3" 重叠 → 去重后覆盖 5 步而非 6 步
+        trajs = [make_traj(f"t{i}", [f"页面{j}（动作）" for j in range(6)]) for i in range(3)]
+        signals = compute_stat_score(
+            ConfidenceConfig(), 3, [6, 6, 6], self._patterns([["动作1到动作5"], ["动作3"]]),
+            False, None, trajs,
+        )[1]
+        self.assertAlmostEqual(signals["redundancy_ratio"], 1.0 - 5.0 / 18.0)
+
+    def test_redundancy_ratio_falls_back_when_steps_unparseable(self):
+        # redundant_steps 为空（无步骤信息）→ 回退轨迹级口径（旧行为）
+        trajs = [make_traj(f"t{i}", [f"页面{j}（动作）" for j in range(6)]) for i in range(3)]
+        patterns = [  # 1 条被标冗余但无步骤明细；其余 2 条完全干净
+            {"redundancy_types": ["重复输入"], "redundant_steps": []},
+            {"redundancy_types": [], "redundant_steps": []},
+            {"redundancy_types": [], "redundant_steps": []},
+        ]
+        signals = compute_stat_score(
+            ConfidenceConfig(), 3, [6, 6, 6], patterns, False, None, trajs,
+        )[1]
+        self.assertAlmostEqual(signals["redundancy_ratio"], 1.0 - 1.0 / 3.0)
+
+    def test_redundancy_ratio_mild_noise_not_saturated(self):
+        """result.json 场景：旧口径全轨迹被标冗余 → 0.0 饱和；
+        步骤级口径下轻微噪声只按实际覆盖步数扣分"""
+        trajs = [make_traj(f"t{i}", [f"页面{j}（动作）" for j in range(8)]) for i in range(7)]
+        patterns = self._patterns([
+            ["动作1到动作2"], ["动作1"], ["动作2"], ["动作1到动作3"],
+            ["动作1到动作4"], ["动作2到动作3"], ["动作3"],
+        ])
+        signals = compute_stat_score(
+            ConfidenceConfig(), 7, [8] * 7, patterns, False, None, trajs,
+        )[1]
+        # 去重覆盖 1-4 共 4 步 / 56 总步数 → 冗余占比极低，信号接近满分
+        self.assertGreater(signals["redundancy_ratio"], 0.9)
 
 
 class TestSchemasFix(unittest.TestCase):

@@ -1181,6 +1181,17 @@ class PlanGenerationPipeline:
             log(f"      -> [{intent}] 路径 margin 计算异常，降级跳过: {e}",
                 self._intent_log_file(task_cls, app, intent))
             path_margin_inputs = None
+            chosen_type_id = None
+
+        # C-1：选中路径类型的类型内一致性——置信度层"轨迹一致性"信号的正确口径
+        # （簇级 pairwise 一致性把路径多样性当不可信，对多类型簇系统性压分）。
+        chosen_intra_consistency = None
+        if chosen_type_id:
+            chosen_stats_obj = next(
+                (s for s in path_type_stats if s.type_id == chosen_type_id), None
+            )
+            if chosen_stats_obj and chosen_stats_obj.support > 0:
+                chosen_intra_consistency = chosen_stats_obj.intra_consistency
 
         redundant_results = await self.identify_redundant_patterns(group, golden_path_pattern, trajs, count_usage)
         if len(redundant_results) == 3:
@@ -1251,6 +1262,8 @@ class PlanGenerationPipeline:
             "path_type_assignment": dict(path_type_assignment),
             "path_quantification_table": path_quantification_table,
             "path_margin_inputs": path_margin_inputs,
+            "chosen_type_id": chosen_type_id,
+            "chosen_intra_consistency": chosen_intra_consistency,
 
             # stage 2: 选择baseline_plan的过程性输出(包含意图分析，最优plan的推理过程，选出的最优baseline)
             "baseline_plan_content": baseline_plan,
@@ -1278,7 +1291,8 @@ class PlanGenerationPipeline:
             baseline_plan: str | None = None,
             redundant_patterns: List[Dict[str, Any]] | None = None,
             count_usage: bool = False,
-            margin_inputs: Optional[Dict[str, Any]] = None
+            margin_inputs: Optional[Dict[str, Any]] = None,
+            chosen_intra_consistency: Optional[float] = None
     ) -> Optional[EfficientPlan]:
 
         task_cls = group.task_cls
@@ -1383,7 +1397,8 @@ class PlanGenerationPipeline:
                     redundant_patterns_objs=redundant_patterns_objs,
                     plan_gen_parsed=parsed,
                     count_usage=count_usage,
-                    margin_inputs=margin_inputs
+                    margin_inputs=margin_inputs,
+                    chosen_intra_consistency=chosen_intra_consistency
                 )
                 self._accumulate_token_usage(token_usage, review_usage)
 
@@ -1412,7 +1427,8 @@ class PlanGenerationPipeline:
             redundant_patterns_objs: List[RedundantPattern],
             plan_gen_parsed: Dict[str, Any],
             count_usage: bool = False,
-            margin_inputs: Optional[Dict[str, Any]] = None
+            margin_inputs: Optional[Dict[str, Any]] = None,
+            chosen_intra_consistency: Optional[float] = None
     ) -> Tuple[EfficientPlan, Dict[str, int]]:
         """为 plan 计算置信度：统计信号层 + 双阶段 LLM 评估 + 融合，失败时降级为统计分或 None"""
         intent = group.intent_name
@@ -1450,6 +1466,7 @@ class PlanGenerationPipeline:
                 diff_improved=diff_improved,
                 trajectories=group.trajectories,
                 margin_inputs=margin_inputs,
+                chosen_intra_consistency=chosen_intra_consistency,
             )
 
             # ---- 阶段 B: 独立评审 ----
@@ -1546,6 +1563,7 @@ class PlanGenerationPipeline:
             redundant_patterns=redundant_analysis.get("redundant_patterns", []),
             count_usage=count_usage,
             margin_inputs=analysis_result.get("path_margin_inputs"),
+            chosen_intra_consistency=analysis_result.get("chosen_intra_consistency"),
         )
 
     # =========================
@@ -1600,10 +1618,12 @@ class PlanGenerationPipeline:
         group_result["candidate_golden_path_selection_reason"] = analysis.get("candidate_golden_path_selection_reason", "")
         # 候选的golden_path对应的轨迹
         group_result["candidate_trajectories_of_golden_path"] = analysis.get("candidate_trajectories_of_golden_path", [])
-        # P0-5：路径类型量化产物审计（全量类型统计、分配表、margin 输入）
+        # P0-5：路径类型量化产物审计（全量类型统计、分配表、margin 输入、选中类型）
         group_result["path_type_quantification"] = analysis.get("path_type_quantification", [])
         group_result["path_type_assignment"] = analysis.get("path_type_assignment", {})
         group_result["path_margin_inputs"] = analysis.get("path_margin_inputs")
+        group_result["chosen_type_id"] = analysis.get("chosen_type_id")
+        group_result["chosen_intra_consistency"] = analysis.get("chosen_intra_consistency")
         # 选择baseline plan的具体信息
         group_result["baseline_plan_content"] = analysis.get("baseline_plan_content", {})
 

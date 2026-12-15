@@ -290,7 +290,13 @@ def compute_path_type_quantification(
             effective_step_count=len(rep_seq) if rep_seq else (raw_step_stats["min"] or 0),
             intra_consistency=intra_consistency_score(action_lists, seed=seed),
             low_support=(0 < n <= LOW_SUPPORT_THRESHOLD),
-            is_interrupted_type=(n == 0 and len(interrupted) > 0),
+            # 中断类型两形态（真实产物复盘修订）：①成员全部被判"失败且截断"（短截断）；
+            # ②成员全部失败（长探索——失败轨迹更多是绕路后仍未完成，序列未必短于代表主干）。
+            # 全失败类型零成功，不构成路径竞争资格，也不参与 margin 竞争集。
+            is_interrupted_type=(
+                (n == 0 and len(interrupted) > 0)
+                or (n > 0 and success_count == 0)
+            ),
             merged_from=merged_map.get(type_id, []),
         )
         stats_list.append(stats)
