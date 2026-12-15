@@ -1086,6 +1086,8 @@ class PlanGenerationPipeline:
 
     async def analyze_intent_group(self, group: IntentGroup, count_usage: bool = False) -> Dict[str, Any]:
 
+        task_cls = group.task_cls
+        app = group.app
         intent = group.intent_name
         trajs = group.trajectories
 
@@ -1168,20 +1170,25 @@ class PlanGenerationPipeline:
             path_margin_inputs = (
                 compute_path_margins(path_type_stats, chosen_type_id) if chosen_type_id else None
             )
-            if chosen_type_id:
-                merged_note = ""
-                chosen_stats = next(
-                    (s for s in path_type_stats if s.type_id == chosen_type_id), None
-                )
-                if chosen_stats and chosen_stats.merged_from:
-                    merged_note = f"（含合并自 {'/'.join(chosen_stats.merged_from)}）"
-                log(f"      -> [{intent}] 路径 margin 选中类型: {chosen_type_id}{merged_note}",
-                    self._intent_log_file(task_cls, app, intent))
         except Exception as e:
-            log(f"      -> [{intent}] 路径 margin 计算异常，降级跳过: {e}",
-                self._intent_log_file(task_cls, app, intent))
+            log(
+                f"      -> [{intent}] 路径 margin 计算异常，降级跳过: {e}",
+                self._intent_log_file(task_cls, app, intent),
+            )
             path_margin_inputs = None
             chosen_type_id = None
+
+        if chosen_type_id:
+            merged_note = ""
+            chosen_stats = next(
+                (s for s in path_type_stats if s.type_id == chosen_type_id), None
+            )
+            if chosen_stats and chosen_stats.merged_from:
+                merged_note = f"（含合并自 {'/'.join(chosen_stats.merged_from)}）"
+            log(
+                f"      -> [{intent}] 路径 margin 选中类型: {chosen_type_id}{merged_note}",
+                self._intent_log_file(task_cls, app, intent),
+            )
 
         # C-1：选中路径类型的类型内一致性——置信度层"轨迹一致性"信号的正确口径
         # （簇级 pairwise 一致性把路径多样性当不可信，对多类型簇系统性压分）。
