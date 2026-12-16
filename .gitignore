@@ -235,3 +235,7 @@ data/*.db-wal
 .idea/
 *.md
 !plan_generation_ood/agent/skills/**/SKILL.md
+
+# 本地测试脚本：不入库（test/ 目录与仓库根遗留的 test_*.py）
+test/
+/test_*.py
