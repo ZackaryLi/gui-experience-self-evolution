@@ -90,8 +90,10 @@ def get_normalized_key(app: str, instruction: str) -> str:
 # 泛化判定（层 D 检测器的最小内联版，分级判定防误杀）：
 # - 强占位词（指定/相关/业务）：命中即泛化——"执行指定任务"类泛化名全部含此特征；
 # - 弱泛化词（任务/内容/操作/页面/功能/信息）：单独出现不算泛化（"执行签到任务"
-#   含具体业务"签到"，是合格名），仅当剔除弱词后剩余内容 ≤2 字才判泛化
-#   （如"执行任务"剔除后只剩"执行"）。
+#   含具体业务"签到"，是合格名），仅当剔除弱词后剩余内容 ≤2 字**且短于原名**
+#   才判泛化（如"执行任务"剔除后只剩"执行"2字<原名4字→泛化；"答题"本身
+#   2字、剔除后未变短——它就是实词本身，非泛化）。
+#   相对判定的背景：绝对阈值 ≤2 会误杀所有双字好名（答题/签到/导航/登录）。
 _GENERIC_STRONG_MARKERS = ("指定", "相关", "业务")
 _GENERIC_WEAK_WORDS = ("任务", "内容", "操作", "页面", "功能", "信息")
 
@@ -105,7 +107,10 @@ def _is_generic_name(name: str) -> bool:
     stripped = name
     for weak in _GENERIC_WEAK_WORDS:
         stripped = stripped.replace(weak, "")
-    return len(stripped.strip()) <= 2
+    stripped = stripped.strip()
+    # 相对判定：剔除弱词后几乎无实质内容（≤2字）且确实剔掉了东西
+    # （短于原名）——纯双字实词（答题）剔除前后等长，不判泛化
+    return len(stripped) <= 2 and len(stripped) < len(name.strip())
 
 
 def _truncate_instruction(instruction: str, limit: int = 12) -> str:
