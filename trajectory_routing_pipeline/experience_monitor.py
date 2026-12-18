@@ -1,0 +1,373 @@
+# -*- coding: utf-8 -*-
+"""经验使用监控：召回、使用、难度分布、成功率与步骤曲线。
+
+设计要点：
+- events.jsonl 是权威明细，追加写，按 sessionid 去重，支持崩溃恢复。
+- daily / curves / summary 均为派生报告，可随时从 events 重算。
+- observe 在预处理阶段调用，observe_outcome 在 Verdict 阶段调用。
+"""
+
+import json
+import re
+import statistics
+import typing as t
+from collections import defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
+
+_PUE_PATTERN = re.compile(r"^PuE-\d+$")
+_DIFFICULTY_LEVELS = ("easy", "medium", "hard")
+
+
+def _is_pue_id(value: t.Any) -> bool:
+    return isinstance(value, str) and bool(_PUE_PATTERN.fullmatch(value.strip()))
+
+
+def _default_daily_metrics() -> dict:
+    return {
+        "recall": 0,
+        "used": 0,
+        "success": 0,
+        "failure": 0,
+        "unknown_outcome": 0,
+        "steps": [],
+        "recall_missing_usage": 0,
+        "step_missing": 0,
+    }
+
+
+def _default_difficulty_dist() -> dict:
+    return {
+        "easy": 0,
+        "medium": 0,
+        "hard": 0,
+        "pue_used": 0,
+        "unknown": 0,
+        "date_estimated": False,
+    }
+
+
+def _step_stats(steps: t.List[int]) -> dict:
+    if not steps:
+        return {
+            "avg_steps": None,
+            "median_steps": None,
+            "p90_steps": None,
+            "step_count": 0,
+        }
+    sorted_steps = sorted(steps)
+    p90_index = min(len(sorted_steps) - 1, int(len(sorted_steps) * 0.9))
+    return {
+        "avg_steps": round(statistics.mean(steps), 2),
+        "median_steps": statistics.median(steps),
+        "p90_steps": sorted_steps[p90_index],
+        "step_count": len(steps),
+    }
+
+
+class ExperienceMonitor:
+    """经验使用监控聚合器。
+
+    事件格式：
+    - observe:  {sessionid, type, stat_date, recall_pue, difficulty, total_step, date_estimated}
+    - outcome:  {sessionid, type, stat_date, difficulty, task_completed, date_estimated}
+    """
+
+    def __init__(self, output_dir: str | Path):
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+        self.events_path = self.output_dir / "events.jsonl"
+        self.daily_dir = self.output_dir / "daily"
+        self.curves_dir = self.output_dir / "curves"
+        self.daily_dir.mkdir(parents=True, exist_ok=True)
+        self.curves_dir.mkdir(parents=True, exist_ok=True)
+
+        # (stat_date, pue_id) -> metrics
+        self.daily: t.Dict[t.Tuple[str, str], dict] = defaultdict(_default_daily_metrics)
+        # stat_date -> difficulty distribution
+        self.difficulty_dist: t.Dict[str, dict] = defaultdict(_default_difficulty_dist)
+
+        self.processed_observes: t.Set[str] = set()
+        self.processed_outcomes: t.Set[str] = set()
+
+        self._load_events()
+        self._events_file = open(self.events_path, "a", encoding="utf-8")
+
+    # ------------------------------------------------------------------
+    # 事件加载与写入
+    # ------------------------------------------------------------------
+
+    def _load_events(self):
+        if not self.events_path.exists():
+            return
+        try:
+            with open(self.events_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    sid = event.get("sessionid")
+                    if not sid:
+                        continue
+                    event_type = event.get("type")
+                    if event_type == "observe":
+                        self.processed_observes.add(sid)
+                        self._apply_observe(event)
+                    elif event_type == "outcome":
+                        self.processed_outcomes.add(sid)
+                        self._apply_outcome(event)
+        except Exception as e:
+            print(f"[ExperienceMonitor] 加载 events.jsonl 失败，将从空状态开始: {e}")
+
+    def _append_event(self, event: dict):
+        try:
+            self._events_file.write(json.dumps(event, ensure_ascii=False) + "\n")
+            self._events_file.flush()
+        except Exception as e:
+            print(f"[ExperienceMonitor] 写入事件失败: {e}")
+
+    # ------------------------------------------------------------------
+    # 内部聚合
+    # ------------------------------------------------------------------
+
+    def _apply_observe(self, event: dict):
+        date = event["stat_date"]
+        difficulty = str(event.get("difficulty", "") or "").strip()
+        recall_list = event.get("recall_pue") or []
+        total_step = event.get("total_step")
+
+        if event.get("date_estimated"):
+            self.difficulty_dist[date]["date_estimated"] = True
+
+        # 召回统计（同一轨迹内去重）
+        recalled = set()
+        for pue in recall_list:
+            if _is_pue_id(pue):
+                recalled.add(pue.strip())
+        for pue in recalled:
+            self.daily[(date, pue)]["recall"] += 1
+
+        # 使用统计与难度分布
+        if _is_pue_id(difficulty):
+            pue = difficulty.strip()
+            self.difficulty_dist[date]["pue_used"] += 1
+            metrics = self.daily[(date, pue)]
+            metrics["used"] += 1
+            if pue not in recalled:
+                metrics["recall_missing_usage"] += 1
+            if isinstance(total_step, int) and total_step >= 0:
+                metrics["steps"].append(total_step)
+            else:
+                metrics["step_missing"] += 1
+        elif difficulty in _DIFFICULTY_LEVELS:
+            self.difficulty_dist[date][difficulty] += 1
+        else:
+            self.difficulty_dist[date]["unknown"] += 1
+
+    def _apply_outcome(self, event: dict):
+        difficulty = str(event.get("difficulty", "") or "").strip()
+        if not _is_pue_id(difficulty):
+            return
+        date = event["stat_date"]
+        pue = difficulty.strip()
+        task_completed = event.get("task_completed")
+        metrics = self.daily[(date, pue)]
+        if task_completed is True:
+            metrics["success"] += 1
+        elif task_completed is False:
+            metrics["failure"] += 1
+        else:
+            metrics["unknown_outcome"] += 1
+
+    # ------------------------------------------------------------------
+    # 对外接口
+    # ------------------------------------------------------------------
+
+    def observe(self, traj: dict):
+        """预处理阶段调用：统计召回、使用、难度分布与步骤。"""
+        sid = traj.get("sessionid")
+        if not sid or sid in self.processed_observes:
+            return
+
+        stat_date = traj.get("stat_date")
+        date_estimated = False
+        if not stat_date:
+            stat_date = datetime.now().strftime("%Y-%m-%d")
+            date_estimated = True
+
+        event = {
+            "sessionid": sid,
+            "type": "observe",
+            "stat_date": stat_date,
+            "recall_pue": traj.get("recall_pue") or [],
+            "difficulty": traj.get("difficulty", ""),
+            "total_step": traj.get("total_step"),
+            "date_estimated": date_estimated,
+        }
+        self._apply_observe(event)
+        self._append_event(event)
+        self.processed_observes.add(sid)
+
+    def observe_outcome(self, traj: dict, task_completed: t.Optional[bool]):
+        """Verdict 阶段调用：统计使用经验轨迹的成败。"""
+        sid = traj.get("sessionid")
+        if not sid or sid in self.processed_outcomes:
+            return
+
+        difficulty = str(traj.get("difficulty", "") or "").strip()
+        if not _is_pue_id(difficulty):
+            return
+
+        stat_date = traj.get("stat_date")
+        date_estimated = False
+        if not stat_date:
+            stat_date = datetime.now().strftime("%Y-%m-%d")
+            date_estimated = True
+
+        event = {
+            "sessionid": sid,
+            "type": "outcome",
+            "stat_date": stat_date,
+            "difficulty": difficulty,
+            "task_completed": task_completed,
+            "date_estimated": date_estimated,
+        }
+        self._apply_outcome(event)
+        self._append_event(event)
+        self.processed_outcomes.add(sid)
+
+    # ------------------------------------------------------------------
+    # 报告生成
+    # ------------------------------------------------------------------
+
+    def _build_daily_payloads(self) -> t.Dict[str, dict]:
+        by_date: t.Dict[str, dict] = defaultdict(dict)
+        for (date, pue), metrics in self.daily.items():
+            total_outcome = metrics["success"] + metrics["failure"]
+            success_rate = (
+                round(metrics["success"] / total_outcome, 4) if total_outcome else None
+            )
+            by_date[date][pue] = {
+                "recall": metrics["recall"],
+                "used": metrics["used"],
+                "success": metrics["success"],
+                "failure": metrics["failure"],
+                "unknown_outcome": metrics["unknown_outcome"],
+                "success_rate": success_rate,
+                "recall_missing_usage": metrics["recall_missing_usage"],
+                "step_missing": metrics["step_missing"],
+                **_step_stats(metrics["steps"]),
+            }
+
+        payloads = {}
+        for date, experiences in by_date.items():
+            dist = dict(self.difficulty_dist.get(date, _default_difficulty_dist()))
+            dist_total = sum(dist.get(k, 0) for k in (*_DIFFICULTY_LEVELS, "pue_used", "unknown"))
+            payloads[date] = {
+                "date": date,
+                "difficulty_distribution": {**dist, "total": dist_total},
+                "experiences": experiences,
+            }
+
+        # 只有 difficulty 分布、没有经验数据的日期也要落盘
+        for date, dist in self.difficulty_dist.items():
+            if date not in payloads:
+                dist_total = sum(dist.get(k, 0) for k in (*_DIFFICULTY_LEVELS, "pue_used", "unknown"))
+                payloads[date] = {
+                    "date": date,
+                    "difficulty_distribution": {**dict(dist), "total": dist_total},
+                    "experiences": {},
+                }
+        return payloads
+
+    def _flush_daily(self, payloads: t.Dict[str, dict]):
+        for date, payload in payloads.items():
+            path = self.daily_dir / f"{date}.json"
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+
+    def _flush_curves(self, payloads: t.Dict[str, dict]):
+        if not payloads:
+            return
+        all_dates = sorted(payloads.keys())
+        latest = datetime.strptime(all_dates[-1], "%Y-%m-%d").date()
+        dates = [(latest - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+
+        all_pues = sorted({pue for payload in payloads.values() for pue in payload["experiences"]})
+        success_rate = {pue: [] for pue in all_pues}
+        avg_steps = {pue: [] for pue in all_pues}
+
+        for date in dates:
+            experiences = payloads.get(date, {}).get("experiences", {})
+            for pue in all_pues:
+                metrics = experiences.get(pue)
+                if metrics is None:
+                    success_rate[pue].append(None)
+                    avg_steps[pue].append(None)
+                else:
+                    success_rate[pue].append(metrics["success_rate"])
+                    avg_steps[pue].append(metrics["avg_steps"])
+
+        curve_payload = {
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "dates": dates,
+            "success_rate": success_rate,
+            "avg_steps": avg_steps,
+        }
+        with open(self.curves_dir / "last_7d.json", "w", encoding="utf-8") as f:
+            json.dump(curve_payload, f, ensure_ascii=False, indent=2)
+
+    def _flush_summary(self, payloads: t.Dict[str, dict]):
+        pue_totals: t.Dict[str, dict] = defaultdict(lambda: {"recall": 0, "used": 0})
+        for payload in payloads.values():
+            for pue, metrics in payload["experiences"].items():
+                pue_totals[pue]["recall"] += metrics["recall"]
+                pue_totals[pue]["used"] += metrics["used"]
+
+        total_recall = sum(v["recall"] for v in pue_totals.values())
+        total_used = sum(v["used"] for v in pue_totals.values())
+
+        difficulty_total = _default_difficulty_dist()
+        for payload in payloads.values():
+            dist = payload["difficulty_distribution"]
+            for key in (*_DIFFICULTY_LEVELS, "pue_used", "unknown"):
+                difficulty_total[key] += dist.get(key, 0)
+            difficulty_total["date_estimated"] = (
+                difficulty_total["date_estimated"] or dist.get("date_estimated", False)
+            )
+
+        summary = {
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "total_recall": total_recall,
+            "total_used": total_used,
+            "overall_usage_rate": round(total_used / total_recall, 4) if total_recall else None,
+            "top_recalled": sorted(
+                [{"pue": pue, "count": v["recall"]} for pue, v in pue_totals.items()],
+                key=lambda x: -x["count"],
+            )[:20],
+            "top_used": sorted(
+                [{"pue": pue, "count": v["used"]} for pue, v in pue_totals.items()],
+                key=lambda x: -x["count"],
+            )[:20],
+            "difficulty_distribution": difficulty_total,
+        }
+        with open(self.output_dir / "summary.json", "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=2)
+
+    def flush(self):
+        """生成每日明细、近七天曲线与全局汇总。"""
+        payloads = self._build_daily_payloads()
+        self._flush_daily(payloads)
+        self._flush_curves(payloads)
+        self._flush_summary(payloads)
+
+    def close(self):
+        if getattr(self, "_events_file", None) and not self._events_file.closed:
+            self._events_file.close()

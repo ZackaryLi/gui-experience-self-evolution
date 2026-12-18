@@ -40,6 +40,7 @@ from .verdict import (
 )
 
 from .intent_gating import BandedGatingConfig, gate_cluster_pair, merge_gated_clusters
+from .experience_monitor import ExperienceMonitor
 
 LOG_FILE = "run.log"
 MAX_LLM_CONCURRENCY = 6
@@ -135,19 +136,37 @@ def normalize_cluster_name(name: str) -> str:
     return s.strip() or name
 
 
+def _is_pure_noun_phrase(name: str, action: str) -> bool:
+    """纯名词短语判定（补丁 2）：候选不含 core_action 的任何动词词根
+    → 意图名缺动词，读者无法回答"完成什么操作"（如裸 target"在线课程"）。
+
+    判据宽松即可：action 首两字（动词词根）是否出现在候选中。
+    "学习在线课程"含"学习"→ 非纯名词，通过；"在线课程"不含 → 否决。
+    action 为空时无法判定，返回 False（不否决，避免误杀）。
+    """
+    if not name or not action:
+        return False
+    verb_root = action[:2]
+    return verb_root and verb_root not in name
+
+
 def build_bypass_cluster_name(item: dict, fallback_label: str) -> t.Tuple[str, str]:
     """单成员簇的旁路命名（层 B 降级链），返回 (簇名, 名源标记)。
 
-    优先级：core_action+specific_target 连写 > specific_target > core_intent
-    → 全部候选泛化时降级为原始指令截断 → 指令也不可用时回退占位名。
+    优先级（v3 后反转）：core_intent > action+target 连写拼接 > 裸 target
+    → 全部候选不可用时降级为原始指令截断 → 仍不行则宽容重试 → 占位名。
 
-    两处口径修正：
-    - 拼接候选改为无空格连写 f"{action}{target}"——与 core_intent 的
-      连写口径及 build_composite_text 对齐（方案 D），根治"查询 账单"
-      空格分裂的源头；拼接（"查询账单"）优先于裸 target（"账单"），
-      与 core_intent 口径一致且信息量更高。
-    - 返回名源标记 NAME_SOURCE_CONCAT：旁路命名的簇不经过 LLM 精修，
-      名字是字段拼接的临时产物，下游凭此识别"待精修簇名"。
+    口径修正记录：
+    - 【补丁 2】优先级反转：core_intent 最优先——v3 提取纪律（动词归一+
+      忠实转录+语义重叠去重）下它是质量最高的字段，旁路忠实消费提取
+      产物；机械拼接降为 core_intent 缺失时的回退（旧产物兼容）；
+    - 【补丁 2】纯名词否决：候选不含 action 动词词根（如裸 target
+      "在线课程"）→ 跳过；全部候选被否决时降级指令截断，仍不行则
+      宽容重试（纯名词名总比占位名强）；
+    - 拼接候选无空格连写 f"{action}{target}"（方案 D）；
+    - 语义重叠去重（答题+题目→答题）在旁路层不做机械检测——机械
+      判据判不出语义重叠，该职责完全交给提取层 v3 规则；
+    - 返回名源标记 NAME_SOURCE_CONCAT（旁路临时名，待精修）。
 
     所有候选均过 normalize_cluster_name 归一化。
     """
@@ -156,22 +175,32 @@ def build_bypass_cluster_name(item: dict, fallback_label: str) -> t.Tuple[str, s
     intent = str(item.get("intent", "") or "").strip()
 
     candidates = []
+    # v3 后候选优先级反转：core_intent 最优先——它是提取层按"动词归一+
+    # 忠实转录+语义重叠去重"纪律产出的质量最高字段；机械拼接降为
+    # core_intent 缺失时的回退（旧产物兼容）。语义重叠（答题+题目）
+    # 在旁路层不做机械检测——机械判据判不出语义重叠，该职责完全交给
+    # 提取层 v3 规则，旁路忠实消费提取产物即可
+    if intent:
+        candidates.append(intent)
     if action and target:
         candidates.append(f"{action}{target}")
     if target:
         candidates.append(target)
-    if intent:
-        candidates.append(intent)
 
     for cand in candidates:
-        if cand and not _is_generic_name(cand):
+        if (cand and not _is_generic_name(cand)
+                and not _is_pure_noun_phrase(cand, action)):
             return normalize_cluster_name(cand), NAME_SOURCE_CONCAT
 
-    # 全部候选泛化 → 指令截断兜底
+    # 全部候选不可用 → 指令截断兜底
     instruction = _truncate_instruction(str(item.get("instruction", "") or ""))
     if instruction:
         return normalize_cluster_name(instruction), NAME_SOURCE_CONCAT
-    # 指令不可用：取最长候选（有具体信息总比占位名强）
+    # 指令不可用：放宽带宽——跳过纯名词否决重试（纯名词名总比占位名强）
+    for cand in candidates:
+        if cand and not _is_generic_name(cand):
+            return normalize_cluster_name(cand), NAME_SOURCE_CONCAT
+    # 指令也不可用：取最长候选（有具体信息总比占位名强）
     if candidates:
         return normalize_cluster_name(max(candidates, key=len)), NAME_SOURCE_CONCAT
     return fallback_label, NAME_SOURCE_CONCAT
@@ -400,6 +429,8 @@ class TrajectoryRoutingPipeline:
         self.count_usage = count_usage
         # 带宽式门控配置（方案 3.3）：阈值占位默认值，待 calibration 报告校准后修正
         self.gating_config = BandedGatingConfig()
+        # 经验使用监控：events.jsonl 为权威明细，启动时恢复，收尾时生成报告
+        self.experience_monitor = ExperienceMonitor(self.save_path / "experience_monitor")
         # 双用途表征监控（方案 3.2）：结构化字段产出率 / embedding 失败数，
         # 与 perf_stats 同批刷盘，供观测新表征落地质量
         self.embedding_field_stats = {
@@ -615,6 +646,45 @@ class TrajectoryRoutingPipeline:
 
         return valid_step_count
 
+    @staticmethod
+    def _extract_stat_date(trajectory: t.Dict[str, t.Any]) -> t.Optional[str]:
+        """从原始轨迹中提取统计日期（YYYY-MM-DD）。
+
+        优先读取常见时间字段，支持秒/毫秒时间戳与常见日期字符串；
+        无法提取时返回 None，由 ExperienceMonitor 用处理日期兜底。
+        """
+        candidate_keys = (
+            "stat_date", "date", "executeTime", "execute_time",
+            "finishTime", "finish_time", "startTime", "start_time",
+            "timestamp", "createTime", "create_time",
+        )
+        for key in candidate_keys:
+            value = trajectory.get(key)
+            if value is None:
+                continue
+            if isinstance(value, (int, float)):
+                ts = value / 1000 if value > 1e12 else value
+                try:
+                    return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+                except (ValueError, OSError, OverflowError):
+                    continue
+            text = str(value).strip()
+            if not text:
+                continue
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+                return text
+            for fmt, length in (
+                    ("%Y-%m-%d %H:%M:%S", 19),
+                    ("%Y-%m-%dT%H:%M:%S", 19),
+                    ("%Y/%m/%d", 10),
+                    ("%Y%m%d", 8),
+            ):
+                try:
+                    return datetime.datetime.strptime(text[:length], fmt).strftime("%Y-%m-%d")
+                except ValueError:
+                    continue
+        return None
+
     def trajectory_normalize(self, raw_traj: t.Union[str, t.Dict[str, t.Any]]):
         """
         修正了原版的 normalize，确保返回标准化的字典结构，
@@ -658,7 +728,12 @@ class TrajectoryRoutingPipeline:
             "plan": plan,
             "rule_id": rule_id,
             "app": app,
-            "intent_scene": intent_scene
+            "intent_scene": intent_scene,
+            # 经验监控字段：召回列表、实际使用/难度、原始总步数、统计日期
+            "recall_pue": trajectory.get("recallPuE") or [],
+            "difficulty": str(trajectory.get("difficulty", "") or "").strip(),
+            "total_step": trajectory.get("totalStep"),
+            "stat_date": self._extract_stat_date(trajectory),
         }
 
         # 改进 2：子串快速短路——无 vision 标签时跳过 DOTALL 长文本正则
@@ -1582,7 +1657,13 @@ class TrajectoryRoutingPipeline:
                         for status, traj in batch_results:
                             if status == "skipped":
                                 status_counter["skipped"] += 1
-                            elif status == "rejection_case":
+                                continue
+
+                            # 经验监控：先于业务结果统计召回/使用/难度/步骤，
+                            # 避免业务已落盘但监控丢失导致重跑时监控永久缺失
+                            self.experience_monitor.observe(traj)
+
+                            if status == "rejection_case":
                                 status_counter["rejection_case"] += 1
                                 await write_queue.put(("rejection_case", traj))
                             elif status == "success_parsing":
@@ -1750,8 +1831,13 @@ class TrajectoryRoutingPipeline:
                     if invalid_reason is not None:
                         traj["verdict_invalid_reason"] = invalid_reason
                         verdict_monitor["parse_failed_trajs"] += 1
+                        # 完成状态无法确定的轨迹不计入成功率，单独记录 unknown_outcome
+                        self.experience_monitor.observe_outcome(traj, None)
                         await write_queue.put(("parse_failed", traj))
                         continue
+
+                    # 经验监控：在业务结果落盘前记录使用经验轨迹的成败
+                    self.experience_monitor.observe_outcome(traj, task_completed)
 
                     # 2. 合法结果再做防幻觉清洗、父子编码自动纠偏，并写回 traj['verdict']
                     normalized_verdict, warnings = validate_and_normalize_verdict(verdict)
@@ -2481,6 +2567,9 @@ class TrajectoryRoutingPipeline:
 
                 self._set_wall_time("stage3_post_routing_and_split", time.perf_counter() - t_post_start)
 
+                # 经验监控：生成每日明细、近七天曲线与全局汇总
+                self.experience_monitor.flush()
+
                 # =========================================================================
                 # 【收尾汇总】
                 # =========================================================================
@@ -2497,6 +2586,8 @@ class TrajectoryRoutingPipeline:
                 self.log(f"========== 全量管线处理完成，总耗时: {total_elapsed:.2f} 秒 ==========")
 
             finally:
+                if hasattr(self, "experience_monitor") and self.experience_monitor:
+                    self.experience_monitor.close()
                 if hasattr(self, "llm") and self.llm:
                     await self.llm.close()
                 if hasattr(self, "embedding_client") and self.embedding_client:
