@@ -1,18 +1,19 @@
 """
 路径类型量化模块
 从"轨迹 → 路径类型"分配表出发，对每种执行路径类型做确定性量化统计：
-支持数、平滑成功率、步骤统计、类型内一致性，以及被选中路径相对备选的 margin 信号。
+支持数、成功率、步骤统计、类型内一致性，以及被选中路径相对备选的 margin 信号。
 
 设计约束（见 docs/plan_generation_ind-黄金路径量化提取-改造计划.md 〇-2）：
   - 本模块必须可独立 import 单测：不得 import pipeline.py、不得在模块级读取配置；
   - 只依赖 schemas.py 与标准库 / numpy；
   - 一致性抽样的随机性必须带种子（默认 42），保证量化表可快照测试。
 
-统计口径约定（〇-6）：
+统计口径约定（〇-6，2026-12-21 修订）：
   - 原始步数取 TrajectoryRecord.step_count 的分布统计；
   - 有效主干交互数取该类型代表动作序列的长度（stage-1 已输出清洗后的主干序列），程序推导；
-  - 成功率使用 Laplace 平滑 (成功数+1)/(n+2)：路径类型支持数常为个位数，
-    裸比例会让 2/2=100% 与 8/8=100% 无法区分证据强度；
+  - 成功率为**裸比例** success_count / support：是多少就是多少（1成功/0失败 = 100%）。
+    证据强度的区分由 low_support 标记（support ≤ 2）承担，不再使用 Laplace 平滑——
+    平滑会把全成功类型压到 0.667~0.955，与"全部成功"的直觉语义不符；
   - 失败且被判为"中断"的轨迹归中断类型，与完整路径类型分开统计。
 """
 import random
@@ -109,7 +110,7 @@ class PathTypeStats:
     interrupted_count: int = 0         # 归入该类型但执行中断（失败且序列不完整）的轨迹数
     success_count: int = 0
     failed_count: int = 0
-    success_rate: float = 0.0          # Laplace 平滑成功率 (成功数+1)/(n+2)
+    success_rate: float = 0.0          # 裸比例成功率 = success_count / support（全成功=1.0；证据强度由 low_support 区分）
     raw_step_stats: Dict[str, Any] = field(default_factory=dict)  # 原始步数：avg/min/max/distribution
     effective_step_count: int = 0      # 有效主干交互数 = len(representative_sequence)
     intra_consistency: float = 0.5
@@ -270,8 +271,9 @@ def compute_path_type_quantification(
         success_count = sum(1 for t in complete_members if t.task_status == "success")
         failed_count = len(complete_members) - success_count
         n = len(complete_members)
-        # Laplace 平滑：小样本类型 2/2 与 8/8 的成功率不同
-        success_rate = (success_count + 1) / (n + 2) if n > 0 else 0.5
+        # 裸比例成功率（2026-12-21 口径修订）：是多少就是多少，全成功即 1.0；
+        # 小样本的证据强度区分由 low_support 标记承担。无完整成员的中断类型给中性 0.5（不参与竞争）。
+        success_rate = (success_count / n) if n > 0 else 0.5
 
         action_lists = [t.get_actions() for t in complete_members if t.get_actions()]
 
@@ -329,7 +331,7 @@ def format_quantification_table(
 
     header = ["类型", "标签", "支持数", "有效主干步数", "原始步数(avg/min/max)", "类型内一致性"]
     if include_success_rate:
-        header.append("平滑成功率")
+        header.append("成功率")
 
     lines = [" | ".join(header)]
     for s in stats_list:
@@ -416,7 +418,7 @@ def compute_path_margins(
       - 量化表为空 / 选中类型不在表中 / 过滤后无有效备选。
 
     返回 dict 的字段：
-      success_margin: 选中平滑成功率 - 最优备选平滑成功率（仅非全成功意图时有意义）
+      success_margin: 选中成功率 - 最优备选成功率（仅非全成功意图时有意义；低支持备选的虚高风险由 low_support 标记提示，消费方据此降权）
       step_margin:    (最短备选有效主干步数 - 选中步数) / 最短备选步数
       all_success:     全成功意图标志（success_margin 无区分力，信号层应剔除）
       excluded_*:      竞争集过滤计数（审计用）

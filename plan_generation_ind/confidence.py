@@ -102,7 +102,7 @@ def step_consistency_score(step_counts: List[int], minimum_score:float=MINIMUM_S
 
 
 def path_success_margin_score(margin_inputs: Optional[Dict[str, Any]]) -> Optional[float]:
-    """成功率 margin 信号：选中路径相对最优备选的平滑成功率优势。
+    """成功率 margin 信号：选中路径相对最优备选的成功率优势（裸比例口径）。
 
     退化契约（返回 None = 信号剔除，调用方不加入 signals 字典）：
       - 量化表缺失 / 无备选 → None（不给中性分，回归纯绝对量行为）；
