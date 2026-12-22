@@ -9,7 +9,8 @@
   统计"与"难度分布桶"，每个合法取值（经验 ID PuE-xxx/PE-xxx/rule-xxx 或
   类别 easy/medium/hard/tool/new_task/blocked）都是独立统计键，获得同样的
   recall/used/success/failure/steps 指标；范围外归 other。
-  多值（pue_multi:A,B）时同一条轨迹的结果计入列表中的每一条经验。
+  多值为逗号分隔的经验 ID 列表（如 "PuE-1,PuE-2"，无前缀），同一条轨迹的
+  结果计入列表中的每一条经验。
   历史提示：旧版 observe_outcome 跳过非 PuE-xxx 的轨迹，因此旧 events.jsonl
   中不存在这些轨迹的 outcome 明细——按 events 重算无法补齐，类别键的
   成败统计仅覆盖本改动之后处理的数据。
@@ -26,7 +27,6 @@ from pathlib import Path
 _PUE_PATTERN = re.compile(r"^PuE-\d+$")
 _PE_PATTERN = re.compile(r"^PE-\d+$")
 _RULE_PATTERN = re.compile(r"^rule-\d+$")
-_MULTI_PREFIX = "pue_multi:"
 
 # difficulty 字段的合法取值（统一按字段统计口径，2026-12-22 修订）：
 # - 经验 ID：PuE-xxx / PE-xxx / rule-xxx（数字后缀）
@@ -68,12 +68,14 @@ def _difficulty_category(key: str) -> str:
 def parse_difficulty(value: t.Any) -> t.List[str]:
     """解析 difficulty 字段为统计键列表（统一按字段统计）。
 
-    两种形态：
-    - 多值：'pue_multi:PuE-123,PuE-456' → ['PuE-123', 'PuE-456']。
-      列表项只接受经验 ID（PuE-xxx / PE-xxx / rule-xxx），非法项丢弃、重复去重
-      （保持顺序）；全部非法或为空 → ['other']。
-    - 单值：经验 ID 或类别值（easy/medium/hard/tool/new_task/blocked）→ 单键；
-      范围外 → ['other']。
+    两种形态（2026-12-22 确认：多值无前缀、逗号分隔）：
+    - 多值：'PuE-123,PuE-456' → ['PuE-123', 'PuE-456']。**含逗号即视为多值**，
+      列表项只接受经验 ID（PuE-xxx / PE-xxx / rule-xxx），非法项丢弃、重复
+      去重（保持顺序）；全部非法 → ['other']。
+      注意：类别值（easy/tool 等）不会出现在多值里，含逗号的类别串
+      （如 'easy,medium'）按多值解析后无合法项，归 'other'。
+    - 单值（不含逗号）：经验 ID 或类别值（easy/medium/hard/tool/new_task/
+      blocked）→ 单键；范围外 → ['other']。
 
     返回值恒非空；每个键独立计入 used/难度分布/outcome/steps 统计
     （多值时同一条轨迹的结果计入列表中的每一条经验）。
@@ -84,14 +86,15 @@ def parse_difficulty(value: t.Any) -> t.List[str]:
     if not text:
         return [_OTHER_KEY]
 
-    lowered = text.lower()
-    if lowered.startswith(_MULTI_PREFIX):
-        items = [item.strip() for item in text[len(_MULTI_PREFIX):].split(",")]
+    # 含逗号 → 多值：按逗号拆分，逐项按经验 ID 过滤
+    if "," in text:
+        items = [item.strip() for item in text.split(",")]
         keys = [k for k in dict.fromkeys(items) if _is_experience_id(k)]
         return keys or [_OTHER_KEY]
 
     if _is_experience_id(text):
         return [text]
+    lowered = text.lower()
     if lowered in _DIFFICULTY_CATEGORIES:
         return [lowered]
     return [_OTHER_KEY]
