@@ -5,6 +5,14 @@
 - events.jsonl 是权威明细，追加写，按 sessionid 去重，支持崩溃恢复。
 - daily / curves / summary 均为派生报告，可随时从 events 重算。
 - observe 在预处理阶段调用，observe_outcome 在 Verdict 阶段调用。
+- difficulty 字段统一按字段统计（2026-12-22 口径修订）：不再区分"按经验 ID
+  统计"与"难度分布桶"，每个合法取值（经验 ID PuE-xxx/PE-xxx/rule-xxx 或
+  类别 easy/medium/hard/tool/new_task/blocked）都是独立统计键，获得同样的
+  recall/used/success/failure/steps 指标；范围外归 other。
+  多值（pue_multi:A,B）时同一条轨迹的结果计入列表中的每一条经验。
+  历史提示：旧版 observe_outcome 跳过非 PuE-xxx 的轨迹，因此旧 events.jsonl
+  中不存在这些轨迹的 outcome 明细——按 events 重算无法补齐，类别键的
+  成败统计仅覆盖本改动之后处理的数据。
 """
 
 import json
@@ -16,11 +24,77 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 _PUE_PATTERN = re.compile(r"^PuE-\d+$")
-_DIFFICULTY_LEVELS = ("easy", "medium", "hard")
+_PE_PATTERN = re.compile(r"^PE-\d+$")
+_RULE_PATTERN = re.compile(r"^rule-\d+$")
+_MULTI_PREFIX = "pue_multi:"
+
+# difficulty 字段的合法取值（统一按字段统计口径，2026-12-22 修订）：
+# - 经验 ID：PuE-xxx / PE-xxx / rule-xxx（数字后缀）
+# - 类别值：easy / medium / hard / tool / new_task / blocked
+# - 范围外（含空、无法解析、多值列表全非法）一律归 other
+_DIFFICULTY_CATEGORIES = ("easy", "medium", "hard", "tool", "new_task", "blocked")
+# 难度分布桶：经验 ID 归入各 *_used 桶，类别值独立成桶，范围外归 other
+_DIFFICULTY_BUCKETS = (
+    "easy", "medium", "hard",
+    "pue_used", "pe_used", "rule_used",
+    "tool", "new_task", "blocked", "other",
+)
+_OTHER_KEY = "other"
 
 
-def _is_pue_id(value: t.Any) -> bool:
-    return isinstance(value, str) and bool(_PUE_PATTERN.fullmatch(value.strip()))
+def _is_experience_id(value: t.Any) -> bool:
+    """经验 ID 判定：PuE-xxx / PE-xxx / rule-xxx（数字后缀）"""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    return any(
+        pattern.fullmatch(text)
+        for pattern in (_PUE_PATTERN, _PE_PATTERN, _RULE_PATTERN)
+    )
+
+
+def _difficulty_category(key: str) -> str:
+    """统计键 → 难度分布桶：经验 ID 归 *_used，类别值原样，other 原样"""
+    for pattern, bucket in (
+        (_PUE_PATTERN, "pue_used"),
+        (_PE_PATTERN, "pe_used"),
+        (_RULE_PATTERN, "rule_used"),
+    ):
+        if pattern.fullmatch(key):
+            return bucket
+    return key
+
+
+def parse_difficulty(value: t.Any) -> t.List[str]:
+    """解析 difficulty 字段为统计键列表（统一按字段统计）。
+
+    两种形态：
+    - 多值：'pue_multi:PuE-123,PuE-456' → ['PuE-123', 'PuE-456']。
+      列表项只接受经验 ID（PuE-xxx / PE-xxx / rule-xxx），非法项丢弃、重复去重
+      （保持顺序）；全部非法或为空 → ['other']。
+    - 单值：经验 ID 或类别值（easy/medium/hard/tool/new_task/blocked）→ 单键；
+      范围外 → ['other']。
+
+    返回值恒非空；每个键独立计入 used/难度分布/outcome/steps 统计
+    （多值时同一条轨迹的结果计入列表中的每一条经验）。
+    """
+    if not isinstance(value, str):
+        return [_OTHER_KEY]
+    text = value.strip()
+    if not text:
+        return [_OTHER_KEY]
+
+    lowered = text.lower()
+    if lowered.startswith(_MULTI_PREFIX):
+        items = [item.strip() for item in text[len(_MULTI_PREFIX):].split(",")]
+        keys = [k for k in dict.fromkeys(items) if _is_experience_id(k)]
+        return keys or [_OTHER_KEY]
+
+    if _is_experience_id(text):
+        return [text]
+    if lowered in _DIFFICULTY_CATEGORIES:
+        return [lowered]
+    return [_OTHER_KEY]
 
 
 def _default_daily_metrics() -> dict:
@@ -37,14 +111,9 @@ def _default_daily_metrics() -> dict:
 
 
 def _default_difficulty_dist() -> dict:
-    return {
-        "easy": 0,
-        "medium": 0,
-        "hard": 0,
-        "pue_used": 0,
-        "unknown": 0,
-        "date_estimated": False,
-    }
+    dist = {key: 0 for key in _DIFFICULTY_BUCKETS}
+    dist["date_estimated"] = False
+    return dist
 
 
 def _step_stats(steps: t.List[int]) -> dict:
@@ -139,52 +208,47 @@ class ExperienceMonitor:
 
     def _apply_observe(self, event: dict):
         date = event["stat_date"]
-        difficulty = str(event.get("difficulty", "") or "").strip()
+        keys = parse_difficulty(event.get("difficulty"))
         recall_list = event.get("recall_pue") or []
         total_step = event.get("total_step")
 
         if event.get("date_estimated"):
             self.difficulty_dist[date]["date_estimated"] = True
 
-        # 召回统计（同一轨迹内去重）
+        # 召回统计（同一轨迹内去重；PuE/PE/rule 均为经验 ID）
         recalled = set()
-        for pue in recall_list:
-            if _is_pue_id(pue):
-                recalled.add(pue.strip())
+        for item in recall_list:
+            if _is_experience_id(item):
+                recalled.add(str(item).strip())
         for pue in recalled:
             self.daily[(date, pue)]["recall"] += 1
 
-        # 使用统计与难度分布
-        if _is_pue_id(difficulty):
-            pue = difficulty.strip()
-            self.difficulty_dist[date]["pue_used"] += 1
-            metrics = self.daily[(date, pue)]
+        # 统一按字段统计：每个解析键（经验 ID、类别值或 other）独立计入
+        # used 与难度分布；多值时每个键各计一次
+        for key in keys:
+            self.difficulty_dist[date][_difficulty_category(key)] += 1
+            metrics = self.daily[(date, key)]
             metrics["used"] += 1
-            if pue not in recalled:
+            if _is_experience_id(key) and key not in recalled:
                 metrics["recall_missing_usage"] += 1
             if isinstance(total_step, int) and total_step >= 0:
                 metrics["steps"].append(total_step)
             else:
                 metrics["step_missing"] += 1
-        elif difficulty in _DIFFICULTY_LEVELS:
-            self.difficulty_dist[date][difficulty] += 1
-        else:
-            self.difficulty_dist[date]["unknown"] += 1
 
     def _apply_outcome(self, event: dict):
-        difficulty = str(event.get("difficulty", "") or "").strip()
-        if not _is_pue_id(difficulty):
-            return
+        keys = parse_difficulty(event.get("difficulty"))
         date = event["stat_date"]
-        pue = difficulty.strip()
         task_completed = event.get("task_completed")
-        metrics = self.daily[(date, pue)]
-        if task_completed is True:
-            metrics["success"] += 1
-        elif task_completed is False:
-            metrics["failure"] += 1
-        else:
-            metrics["unknown_outcome"] += 1
+        # 多值时同一条轨迹的结果计入每一条经验；类别键同样获得成败统计
+        for key in keys:
+            metrics = self.daily[(date, key)]
+            if task_completed is True:
+                metrics["success"] += 1
+            elif task_completed is False:
+                metrics["failure"] += 1
+            else:
+                metrics["unknown_outcome"] += 1
 
     # ------------------------------------------------------------------
     # 对外接口
@@ -216,13 +280,13 @@ class ExperienceMonitor:
         self.processed_observes.add(sid)
 
     def observe_outcome(self, traj: dict, task_completed: t.Optional[bool]):
-        """Verdict 阶段调用：统计使用经验轨迹的成败。"""
+        """Verdict 阶段调用：统计带 difficulty 字段轨迹的成败。
+
+        统一口径：所有合法取值（经验 ID 与类别值）都记录 outcome；
+        范围外归 other，不再跳过非 PuE 轨迹。
+        """
         sid = traj.get("sessionid")
         if not sid or sid in self.processed_outcomes:
-            return
-
-        difficulty = str(traj.get("difficulty", "") or "").strip()
-        if not _is_pue_id(difficulty):
             return
 
         stat_date = traj.get("stat_date")
@@ -235,7 +299,7 @@ class ExperienceMonitor:
             "sessionid": sid,
             "type": "outcome",
             "stat_date": stat_date,
-            "difficulty": difficulty,
+            "difficulty": traj.get("difficulty", ""),
             "task_completed": task_completed,
             "date_estimated": date_estimated,
         }
@@ -269,17 +333,17 @@ class ExperienceMonitor:
         payloads = {}
         for date, experiences in by_date.items():
             dist = dict(self.difficulty_dist.get(date, _default_difficulty_dist()))
-            dist_total = sum(dist.get(k, 0) for k in (*_DIFFICULTY_LEVELS, "pue_used", "unknown"))
+            dist_total = sum(dist.get(k, 0) for k in _DIFFICULTY_BUCKETS)
             payloads[date] = {
                 "date": date,
                 "difficulty_distribution": {**dist, "total": dist_total},
                 "experiences": experiences,
             }
 
-        # 只有 difficulty 分布、没有经验数据的日期也要落盘
+        # 只有 difficulty 分布、没有按字段数据的日期也要落盘
         for date, dist in self.difficulty_dist.items():
             if date not in payloads:
-                dist_total = sum(dist.get(k, 0) for k in (*_DIFFICULTY_LEVELS, "pue_used", "unknown"))
+                dist_total = sum(dist.get(k, 0) for k in _DIFFICULTY_BUCKETS)
                 payloads[date] = {
                     "date": date,
                     "difficulty_distribution": {**dict(dist), "total": dist_total},
@@ -337,7 +401,7 @@ class ExperienceMonitor:
         difficulty_total = _default_difficulty_dist()
         for payload in payloads.values():
             dist = payload["difficulty_distribution"]
-            for key in (*_DIFFICULTY_LEVELS, "pue_used", "unknown"):
+            for key in _DIFFICULTY_BUCKETS:
                 difficulty_total[key] += dist.get(key, 0)
             difficulty_total["date_estimated"] = (
                 difficulty_total["date_estimated"] or dist.get("date_estimated", False)
