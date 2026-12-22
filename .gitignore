@@ -224,7 +224,6 @@ data/config.yml
 data/*.db
 data/*.db-journal
 reports/
-experience_dedup_cache/
 __pycache__/
 web_preview/
 

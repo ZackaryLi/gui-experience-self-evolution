@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .embedding import CachedEmbedder, EmbeddingError
 from .models import CandidatePair, Decision, DedupConfig, Experience, PairScore
 from .normalize import normalize_embedding_text
+
+
+class EmbeddingError(RuntimeError):
+    pass
 
 
 def _normalized_vector_map(vectors: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
@@ -22,14 +25,24 @@ def _normalized_vector_map(vectors: Dict[str, np.ndarray]) -> Dict[str, np.ndarr
     return result
 
 
-async def _embed_texts(embedder: CachedEmbedder, texts: Sequence[str]) -> Dict[str, np.ndarray]:
+async def _embed_texts(
+    embedding_client: Any,
+    texts: Sequence[str],
+    model: str,
+) -> Dict[str, np.ndarray]:
     unique_texts = sorted({text for text in texts if text})
     if not unique_texts:
         return {}
-    vectors = await embedder.embed(unique_texts)
+    response = await embedding_client.embeddings.create(
+        input=unique_texts,
+        model=model,
+    )
+    data = sorted(response.data, key=lambda item: item.index)
+    if len(data) != len(unique_texts):
+        raise EmbeddingError("Embedding 返回数量与输入数量不一致")
     return _normalized_vector_map({
-        text: np.asarray(vector, dtype=np.float32)
-        for text, vector in zip(unique_texts, vectors)
+        text: np.asarray(item.embedding, dtype=np.float32)
+        for text, item in zip(unique_texts, data)
     })
 
 
@@ -214,8 +227,8 @@ def _classify(
 
 
 class PairwiseScorer:
-    def __init__(self, embedder: CachedEmbedder, config: DedupConfig) -> None:
-        self.embedder = embedder
+    def __init__(self, embedding_client: Any, config: DedupConfig) -> None:
+        self.embedding_client = embedding_client
         self.config = config
         self.stats = {
             "candidate_pairs": 0,
@@ -235,7 +248,7 @@ class PairwiseScorer:
         self.stats["candidate_pairs"] += len(candidates)
         task_texts = [item.normalized_task for item in left_records]
         task_texts.extend(item.normalized_task for item in right_records)
-        task_vectors = await _embed_texts(self.embedder, task_texts)
+        task_vectors = await _embed_texts(self.embedding_client, task_texts, self.config.model)
         task_scores = _task_similarities(
             left_records,
             right_records,
@@ -283,7 +296,11 @@ class PairwiseScorer:
             candidate = candidates[position]
             instruction_texts.extend(_instruction_texts(left_records[candidate.left_index]))
             instruction_texts.extend(_instruction_texts(right_records[candidate.right_index]))
-        instruction_vectors = await _embed_texts(self.embedder, instruction_texts)
+        instruction_vectors = await _embed_texts(
+            self.embedding_client,
+            instruction_texts,
+            self.config.model,
+        )
 
         for position in instruction_candidate_positions:
             candidate = candidates[position]

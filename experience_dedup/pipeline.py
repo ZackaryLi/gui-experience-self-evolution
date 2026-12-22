@@ -5,10 +5,8 @@ import time
 from collections import Counter, defaultdict
 from dataclasses import asdict, replace
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .embedding import CachedEmbedder, EmbeddingPort, VectorCache
 from .models import (
     Decision,
     DedupConfig,
@@ -98,10 +96,9 @@ def _resolve_alias(aliases: Dict[str, str], record_id: str) -> str:
 
 
 class ExperienceDedupPipeline:
-    def __init__(self, embedder: CachedEmbedder, config: Optional[DedupConfig] = None) -> None:
+    def __init__(self, embedding_client: Any, config: Optional[DedupConfig] = None) -> None:
         self.config = config or DedupConfig()
-        self.scorer = PairwiseScorer(embedder, self.config)
-        self.embedder = embedder
+        self.scorer = PairwiseScorer(embedding_client, self.config)
 
     async def adeduplicate(
         self,
@@ -245,9 +242,6 @@ class ExperienceDedupPipeline:
         high_pairs.sort(key=lambda pair: (pair.relation, *_pair_sort_key(pair)))
         review_pairs.sort(key=lambda pair: (pair.relation, pair.left_id, pair.right_id))
         library_updates.sort(key=lambda item: item.library_experience_id)
-        embedding_stats = dict(self.embedder.stats)
-        embedding_stats["api_calls"] = getattr(self.embedder.embedder, "api_calls", None)
-        cache = self.embedder.cache
         report = {
             "started_at": started_at.isoformat(),
             "duration_seconds": round(time.perf_counter() - started, 6),
@@ -278,8 +272,7 @@ class ExperienceDedupPipeline:
             },
             "data_issues": _data_issues(original_new, original_library),
             "scoring": dict(self.scorer.stats),
-            "embedding": embedding_stats,
-            "cache_warnings": list(cache.warnings) if cache else [],
+            "embedding": {"model": self.config.model},
         }
         return DedupResult(
             new_records=retained_new,
@@ -293,32 +286,29 @@ class ExperienceDedupPipeline:
 async def deduplicate_experiences(
     new_records: Sequence[Dict[str, Any]],
     library_records: Sequence[Dict[str, Any]],
-    embedder: EmbeddingPort,
+    embedding_client: Any = None,
     config: Optional[DedupConfig] = None,
-    cache_dir: str | Path | None = None,
     new_source_name: str = "new",
     library_source_name: str = "library",
 ) -> DedupResult:
-    resolved_config = config or DedupConfig()
-    cache = (
-        VectorCache(
-            cache_dir,
-            resolved_config.model,
-            resolved_config.normalization_version,
+    owns_embedding_client = embedding_client is None
+    if embedding_client is None:
+        from openai import AsyncOpenAI
+
+        from .config import EMBEDDING_BASE_URL, EMBEDDING_TOKEN
+
+        embedding_client = AsyncOpenAI(
+            api_key=EMBEDDING_TOKEN,
+            base_url=EMBEDDING_BASE_URL,
         )
-        if cache_dir is not None
-        else None
-    )
-    cached_embedder = CachedEmbedder(
-        embedder,
-        cache,
-        resolved_config.model,
-        resolved_config.normalization_version,
-    )
-    pipeline = ExperienceDedupPipeline(cached_embedder, resolved_config)
-    return await pipeline.adeduplicate(
-        new_records,
-        library_records,
-        new_source_name,
-        library_source_name,
-    )
+    try:
+        pipeline = ExperienceDedupPipeline(embedding_client, config)
+        return await pipeline.adeduplicate(
+            new_records,
+            library_records,
+            new_source_name,
+            library_source_name,
+        )
+    finally:
+        if owns_embedding_client:
+            await embedding_client.close()
