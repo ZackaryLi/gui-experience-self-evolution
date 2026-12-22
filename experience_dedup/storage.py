@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List
 
 from .models import DedupResult, ExperienceDataError
+from .report import render_report_html
 
 
 NEW_EXPERIENCES_FILE = "去重后新增经验.jsonl"
@@ -14,6 +15,7 @@ HIGH_CONFIDENCE_FILE = "高置信重复对.jsonl"
 LIBRARY_UPDATES_FILE = "库内经验指令合并.jsonl"
 REVIEW_FILE = "疑似重复对.jsonl"
 REPORT_FILE = "去重报告.json"
+HTML_REPORT_FILE = "report.html"
 
 
 def read_jsonl(path: str | Path) -> List[Dict[str, Any]]:
@@ -83,7 +85,9 @@ def write_outputs(
         "high_confidence": output / HIGH_CONFIDENCE_FILE,
         "review": output / REVIEW_FILE,
         "report": output / REPORT_FILE,
+        "html_report": output / HTML_REPORT_FILE,
     }
+    html_report = render_report_html(result, "apply" if apply else "report_only")
     atomic_write_jsonl(
         paths["high_confidence"],
         (pair.to_dict() for pair in result.high_confidence_pairs),
@@ -103,4 +107,5 @@ def write_outputs(
     report = dict(result.report)
     report["mode"] = "apply" if apply else "report_only"
     atomic_write_json(paths["report"], report)
+    _atomic_write(paths["html_report"], lambda output_file: output_file.write(html_report))
     return paths
