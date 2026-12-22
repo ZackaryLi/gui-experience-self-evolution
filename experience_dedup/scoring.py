@@ -29,21 +29,26 @@ async def _embed_texts(
     embedding_client: Any,
     texts: Sequence[str],
     model: str,
+    batch_size: int,
 ) -> Dict[str, np.ndarray]:
     unique_texts = sorted({text for text in texts if text})
     if not unique_texts:
         return {}
-    response = await embedding_client.embeddings.create(
-        input=unique_texts,
-        model=model,
-    )
-    data = sorted(response.data, key=lambda item: item.index)
-    if len(data) != len(unique_texts):
-        raise EmbeddingError("Embedding 返回数量与输入数量不一致")
-    return _normalized_vector_map({
-        text: np.asarray(item.embedding, dtype=np.float32)
-        for text, item in zip(unique_texts, data)
-    })
+    vectors: Dict[str, np.ndarray] = {}
+    for start in range(0, len(unique_texts), batch_size):
+        batch_texts = unique_texts[start:start + batch_size]
+        response = await embedding_client.embeddings.create(
+            input=batch_texts,
+            model=model,
+        )
+        data = sorted(response.data, key=lambda item: item.index)
+        if len(data) != len(batch_texts):
+            raise EmbeddingError("Embedding 返回数量与输入数量不一致")
+        if [item.index for item in data] != list(range(len(batch_texts))):
+            raise EmbeddingError("Embedding 返回索引与输入顺序不一致")
+        for text, item in zip(batch_texts, data):
+            vectors[text] = np.asarray(item.embedding, dtype=np.float32)
+    return _normalized_vector_map(vectors)
 
 
 def _task_similarities(
@@ -248,7 +253,12 @@ class PairwiseScorer:
         self.stats["candidate_pairs"] += len(candidates)
         task_texts = [item.normalized_task for item in left_records]
         task_texts.extend(item.normalized_task for item in right_records)
-        task_vectors = await _embed_texts(self.embedding_client, task_texts, self.config.model)
+        task_vectors = await _embed_texts(
+            self.embedding_client,
+            task_texts,
+            self.config.model,
+            self.config.embedding_batch_size,
+        )
         task_scores = _task_similarities(
             left_records,
             right_records,
@@ -300,6 +310,7 @@ class PairwiseScorer:
             self.embedding_client,
             instruction_texts,
             self.config.model,
+            self.config.embedding_batch_size,
         )
 
         for position in instruction_candidate_positions:

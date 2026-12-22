@@ -32,6 +32,7 @@ class DedupConfig:
     content_guard_missing_review: bool = False
     generic_cross_app_review: bool = True
     pair_block_size: int = 512
+    embedding_batch_size: int = 64
     normalization_version: str = "1"
     parameter_version: str = "v2.0"
 
@@ -57,7 +58,7 @@ class DedupConfig:
                 raise ValueError(f"{name} 必须位于 [0, 1]")
         if self.review_threshold > self.duplicate_threshold:
             raise ValueError("疑似阈值不能高于高置信阈值")
-        if self.pair_block_size <= 0:
+        if self.pair_block_size <= 0 or self.embedding_batch_size <= 0:
             raise ValueError("批大小必须为正整数")
         if not self.model.strip():
             raise ValueError("Embedding 模型名不能为空")
