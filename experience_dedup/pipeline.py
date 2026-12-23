@@ -184,11 +184,13 @@ class ExperienceDedupPipeline:
         working_new = {item.record_id: item for item in original_new}
         aliases: Dict[str, str] = {}
         for pair in within_high:
-            left = working_new.get(pair.left_id)
-            right = working_new.get(pair.right_id)
-            if left is None or right is None:
+            left_id = _resolve_alias(aliases, pair.left_id)
+            right_id = _resolve_alias(aliases, pair.right_id)
+            if left_id == right_id:
                 pair.action = "skipped_already_merged"
                 continue
+            left = working_new[left_id]
+            right = working_new[right_id]
             keeper = _prefer_keeper(left, right)
             donor = right if keeper.record_id == left.record_id else left
             merged = _merge_instructions_into_experience(keeper, donor)
@@ -199,8 +201,8 @@ class ExperienceDedupPipeline:
             pair.kept_id = keeper.record_id
             pair.merged_id = donor.record_id
         for pair in within_high:
-            if pair.kept_id:
-                pair.final_survivor_id = _resolve_alias(aliases, pair.kept_id)
+            lineage_id = pair.kept_id or pair.left_id
+            pair.final_survivor_id = _resolve_alias(aliases, lineage_id)
 
         held_for_review_ids = set()
         for pair in review_pairs:
@@ -273,6 +275,7 @@ class ExperienceDedupPipeline:
                 "new_experiences": len(retained_new),
                 "held_for_review": len(held_for_review_ids),
                 "within_new_merged": len(original_new) - len(working_new),
+                "within_new_remaining": len(working_new),
                 "cross_file_duplicates": len(library_duplicate_new_ids),
                 "library_updates": 0,
                 "library_instructions_added": 0,

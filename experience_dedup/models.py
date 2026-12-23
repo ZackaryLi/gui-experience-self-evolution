@@ -21,6 +21,7 @@ class Decision(str, Enum):
 class DedupConfig:
     model: str = "bge-m3"
     instruction_hit_threshold: float = 0.85
+    within_task_merge_threshold: float = 0.90
     task_weight: float = 0.85
     instruction_weight: float = 0.15
     task_threshold: float = 0.80
@@ -34,7 +35,7 @@ class DedupConfig:
     pair_block_size: int = 512
     embedding_batch_size: int = 64
     normalization_version: str = "1"
-    parameter_version: str = "v2.2"
+    parameter_version: str = "v3.0"
 
     def __post_init__(self) -> None:
         if self.task_weight < 0 or self.instruction_weight < 0:
@@ -47,6 +48,7 @@ class DedupConfig:
             raise ValueError("task 与 instructions 权重之和必须为 1")
         for name in (
             "instruction_hit_threshold",
+            "within_task_merge_threshold",
             "task_threshold",
             "duplicate_threshold",
             "review_threshold",

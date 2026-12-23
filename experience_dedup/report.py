@@ -700,7 +700,7 @@ dialog::backdrop{background:rgba(15,23,42,.58);backdrop-filter:blur(2px)}
             <div class="panel-head">
               <div>
                 <h3>候选关系判定分布</h3>
-                <p>按「新经验内部」与「新经验 → 经验库」拆分的四类判定统计</p>
+                <p>按「批内去重」与「入库去重」拆分的四类判定统计</p>
               </div>
             </div>
             <div class="panel-body">
@@ -743,8 +743,8 @@ dialog::backdrop{background:rgba(15,23,42,.58);backdrop-filter:blur(2px)}
           <input id="dup-search" type="search" placeholder="搜索幸存 ID、关联经验 ID 或 task 文本...">
           <select id="dup-relation">
             <option value="">全部候选关系</option>
-            <option value="within_new">新经验内部</option>
-            <option value="new_to_library">新经验 → 经验库</option>
+            <option value="within_new">批内去重</option>
+            <option value="new_to_library">入库去重</option>
           </select>
           <button type="button" class="btn sm" id="dup-expand-all">全部展开</button>
           <button type="button" class="btn sm" id="dup-collapse-all">全部折叠</button>
@@ -758,13 +758,13 @@ dialog::backdrop{background:rgba(15,23,42,.58);backdrop-filter:blur(2px)}
 
       <!-- VIEW 3: REVIEW WORKBENCH -->
       <section class="view" id="view-review">
-        <div class="view-banner"><h2>人工复核工作台</h2><span>疑似与证据不足经验均保留原记录</span></div>
+        <div class="view-banner"><h2>人工复核工作台</h2><span>批内去重审计采用方，入库去重复核疑似与证据不足记录</span></div>
         <div class="filter-bar">
           <input id="review-search" type="search" placeholder="搜索经验 ID、task 或来源引用...">
           <div class="pill-tabs" id="review-rel-tabs" role="tablist">
             <button type="button" class="pill-tab active" data-rel="">全部关系</button>
-            <button type="button" class="pill-tab" data-rel="within_new">新经验内部</button>
-            <button type="button" class="pill-tab" data-rel="new_to_library">跨库匹配</button>
+            <button type="button" class="pill-tab" data-rel="within_new">批内去重</button>
+            <button type="button" class="pill-tab" data-rel="new_to_library">入库去重</button>
           </div>
           <select id="review-app"><option value="">全部 App 范围</option></select>
           <select id="review-reason"><option value="">全部判定原因</option></select>
@@ -883,6 +883,7 @@ const high = (data.high_confidence_pairs || []).map((p, i) => ({ ...p, _key: "hi
 const reviews = (data.review_pairs || []).map((p, i) => ({ ...p, _key: "review-" + i }));
 const libraryUpdates = data.library_updates || [];
 const newRecords = data.new_records || [];
+const reviewItems = [...high.filter(p => p.relation === "within_new"), ...reviews];
 const pairs = [...high, ...reviews];
 const pairByKey = new Map(pairs.map(p => [p._key, p]));
 
@@ -960,7 +961,7 @@ function chevronSvg() {
   return s;
 }
 
-const relationNames = { within_new: "新经验内部", new_to_library: "新经验 → 经验库" };
+const relationNames = { within_new: "批内去重", new_to_library: "入库去重" };
 const decisionNames = { duplicate: "高置信重复", review: "疑似重复", distinct: "不重复", insufficient: "证据不足" };
 const actionNames = {
   merged_within_new: "文件内部已合并",
@@ -970,6 +971,8 @@ const actionNames = {
   held_for_review: "隔离待人工审核"
 };
 const reasonNames = {
+  WITHIN_TASK_MERGE_THRESHOLD: "批次内 task 达到极度相似合并门槛",
+  WITHIN_TASK_BELOW_MERGE_THRESHOLD: "批次内 task 低于合并门槛",
   TASK_THRESHOLD: "task 达到门槛",
   FINAL_THRESHOLD: "综合分达到高置信门槛",
   FINAL_REVIEW_THRESHOLD: "综合分进入疑似区间",
@@ -986,7 +989,7 @@ const reasonNames = {
 const viewMeta = {
   overview: ["去重总览看板", "输入规模、转化漏斗、判定分布与待复核工作量"],
   duplicates: ["高置信重复与合并血缘", "按最终幸存经验分组，支持检索与左右记录评分审计"],
-  review: ["人工复核工作台", "疑似与证据不足经验统一隔离，不进入新增经验，支持多维筛选与快速翻页审阅"],
+  review: ["人工复核工作台", "批内去重展示合并及采用方，入库去重展示疑似与证据不足记录"],
   library: ["跨库只读检查", "跨库只标注重复并排除新增，不合并、不修改、不取舍库内经验"],
   quality: ["数据质量与运行参数", "定位输入缺失字段，查看分桶统计与完整运行配置快照"]
 };
@@ -1062,13 +1065,14 @@ const newIn = Number(input.new_experiences || 0);
 const libIn = Number(input.library_experiences || 0);
 const newOut = Number(output.new_experiences || 0);
 const withinMerged = Number(output.within_new_merged || 0);
+const afterWithin = Number(output.within_new_remaining ?? Math.max(0, newIn - withinMerged));
 const crossDup = Number(output.cross_file_duplicates || 0);
 const heldForReview = Number(output.held_for_review || 0);
 const issues = report.data_issues || {};
 const issueTotal = Object.values(issues).reduce((acc, v) => acc + Number(v || 0), 0);
 
 $("topbar-chip").textContent =
-  "输入 " + integer(newIn) + " · 新增 " + integer(newOut) + " · 合并 " + integer(withinMerged) + " · 复核 " + integer(reviews.length);
+  "输入 " + integer(newIn) + " · 批内去重后 " + integer(afterWithin) + " · 库内重复 " + integer(crossDup) + " · 待新增 " + integer(newOut);
 
 /* --- Hero KPI Cards & Sub KPI Strip --- */
 const heroKpis = [
@@ -1083,38 +1087,38 @@ const heroKpis = [
     ratio: 100
   },
   {
-    label: "去重后净新增经验",
+    label: "批内去重后的经验数",
+    value: integer(afterWithin),
+    tag: "合并 " + integer(withinMerged) + " 条",
+    tagCls: "blue",
+    accent: "blue",
+    subLeft: "task 极度相似组已收敛",
+    subRight: "批内留存 " + pct(afterWithin, newIn),
+    ratio: newIn ? Math.min(100, (afterWithin / newIn) * 100) : 0,
+    target: "duplicates"
+  },
+  {
+    label: "与库中重复的经验数",
+    value: integer(crossDup),
+    tag: "重复率 " + pct(crossDup, afterWithin),
+    tagCls: crossDup ? "orange" : "green",
+    accent: crossDup ? "orange" : "green",
+    subLeft: "入库去重仅标注并排除",
+    subRight: "查看明细 →",
+    ratio: afterWithin ? Math.min(100, (crossDup / afterWithin) * 100) : 0,
+    barCls: crossDup ? "orange" : "green",
+    target: "duplicates"
+  },
+  {
+    label: "库中待新增经验数",
     value: integer(newOut),
     tag: "净留存 " + pct(newOut, newIn),
     tagCls: "green",
     accent: "green",
-    subLeft: "总去重压降比例",
-    subRight: pct(Math.max(0, newIn - newOut), newIn),
+    subLeft: "无库内重复且无需人工复核",
+    subRight: "待新增 " + integer(newOut) + " 条",
     ratio: newIn ? Math.min(100, (newOut / newIn) * 100) : 0,
     barCls: "green"
-  },
-  {
-    label: "高置信重复处置",
-    value: integer(withinMerged + crossDup),
-    tag: "处置率 " + pct(withinMerged + crossDup, newIn),
-    tagCls: "blue",
-    accent: "blue",
-    subLeft: "内部合并 " + integer(withinMerged) + " · 跨库标注 " + integer(crossDup),
-    subRight: "查看明细 →",
-    ratio: newIn ? Math.min(100, ((withinMerged + crossDup) / newIn) * 100) : 0,
-    target: "duplicates"
-  },
-  {
-    label: "待人工复核经验对",
-    value: integer(reviews.length),
-    tag: reviews.length ? "需人工确认" : "已清零",
-    tagCls: reviews.length ? "orange" : "green",
-    accent: reviews.length ? "orange" : "green",
-    subLeft: "疑似重复 / 证据不足 · 隔离 " + integer(heldForReview) + " 条",
-    subRight: "进入工作台 →",
-    ratio: pairs.length ? Math.min(100, (reviews.length / pairs.length) * 100) : 0,
-    barCls: reviews.length ? "orange" : "green",
-    target: "review"
   }
 ];
 
@@ -1154,7 +1158,6 @@ for (const [label, value, target] of subKpis) {
 }
 
 /* --- Funnel Visualization --- */
-const afterWithin = Math.max(0, newIn - withinMerged);
 $("funnel-rate-badge").textContent = "净留存率 " + pct(newOut, newIn);
 const funnelSteps = [
   { label: "1. 新经验输入", sub: "原始待处理批次", val: newIn, cls: "s1", note: "基准 100%" },
@@ -1349,11 +1352,12 @@ function pairScores(p) {
   return grid;
 }
 
-function recordCard(title, record, other, sourceRef) {
+function recordCard(title, record, other, sourceRef, adopted = false) {
   const card = node("div", "record-card");
   const head = node("div", "record-head");
   head.appendChild(node("h4", "", title));
   head.appendChild(badge(recordId(record), "mono blue"));
+  if (adopted) head.appendChild(badge("✓ 采用此经验", "green"));
   card.appendChild(head);
 
   const body = node("div", "record-body");
@@ -1440,9 +1444,24 @@ function renderModalPair(key) {
     body.appendChild(reasons);
   }
 
+  const adoptedId = p.relation === "within_new" && p.decision === "duplicate"
+    ? (p.kept_id || p.final_survivor_id || "")
+    : "";
   const compare = node("div", "compare");
-  compare.appendChild(recordCard("左侧经验", p.left_record, p.right_record, p.left_source_ref));
-  compare.appendChild(recordCard("右侧经验", p.right_record, p.left_record, p.right_source_ref));
+  compare.appendChild(recordCard(
+    "左侧经验",
+    p.left_record,
+    p.right_record,
+    p.left_source_ref,
+    Boolean(adoptedId) && String(recordId(p.left_record)) === String(adoptedId)
+  ));
+  compare.appendChild(recordCard(
+    "右侧经验",
+    p.right_record,
+    p.left_record,
+    p.right_source_ref,
+    Boolean(adoptedId) && String(recordId(p.right_record)) === String(adoptedId)
+  ));
   body.appendChild(compare);
   body.scrollTop = 0;
 }
@@ -1629,17 +1648,17 @@ $("dup-collapse-all").addEventListener("click", () => $("duplicate-groups").quer
 renderDuplicateGroups();
 
 /* --- Human Review Workbench --- */
-$("badge-review").textContent = integer(reviews.length);
-if (!reviews.length) $("badge-review").classList.remove("warn");
+$("badge-review").textContent = integer(reviewItems.length);
+if (!reviewItems.length) $("badge-review").classList.remove("warn");
 
 let activeReviewRel = "";
-const appScopes = [...new Set(reviews.flatMap(p => p.app_scopes || []))].sort();
+const appScopes = [...new Set(reviewItems.flatMap(p => p.app_scopes || []))].sort();
 for (const scope of appScopes) {
   const option = node("option", "", scope);
   option.value = scope;
   $("review-app").appendChild(option);
 }
-const reviewReasons = [...new Set(reviews.flatMap(p => p.reasons || []))].sort();
+const reviewReasons = [...new Set(reviewItems.flatMap(p => p.reasons || []))].sort();
 for (const reason of reviewReasons) {
   const option = node("option", "", reasonNames[reason] || reason);
   option.value = reason;
@@ -1660,7 +1679,7 @@ function renderReviews() {
   const reason = $("review-reason").value;
   const sort = $("review-sort").value;
 
-  const filtered = reviews.filter(p => {
+  const filtered = reviewItems.filter(p => {
     if (activeReviewRel && p.relation !== activeReviewRel) return false;
     const haystack = norm([p.left_id, p.right_id, taskOf(p.left_record), taskOf(p.right_record), p.left_source_ref, p.right_source_ref].join(" "));
     return (!query || haystack.includes(query))
@@ -1674,11 +1693,11 @@ function renderReviews() {
     return (b[field] ?? -Infinity) - (a[field] ?? -Infinity) || String(a.left_id).localeCompare(String(b.left_id));
   });
 
-  $("review-count").textContent = "显示 " + integer(filtered.length) + " / " + integer(reviews.length) + " 个待复核经验对";
+  $("review-count").textContent = "显示 " + integer(filtered.length) + " / " + integer(reviewItems.length) + " 个批内去重 / 入库复核经验对";
   const container = $("review-table");
   container.replaceChildren();
   if (!filtered.length) {
-    container.appendChild(empty(reviews.length ? "没有符合当前筛选条件的经验对" : "本次没有需要人工复核的经验对"));
+    container.appendChild(empty(reviewItems.length ? "没有符合当前筛选条件的经验对" : "本次没有批内去重或入库复核记录"));
     return;
   }
 
@@ -1700,7 +1719,7 @@ function renderReviews() {
     const statusTd = node("td");
     const stack = node("div", "reason-tags");
     stack.appendChild(badge(relationNames[p.relation] || p.relation, "blue"));
-    stack.appendChild(badge(decisionNames[p.decision] || p.decision, p.decision === "insufficient" ? "red" : "orange"));
+    stack.appendChild(badge(decisionNames[p.decision] || p.decision, p.decision === "duplicate" ? "green" : p.decision === "insufficient" ? "red" : "orange"));
     statusTd.appendChild(stack);
     tr.appendChild(statusTd);
 

@@ -253,6 +253,18 @@ def _classify(
     pair.reasons = tuple(reasons)
 
 
+def _classify_within_task(pair: PairScore, config: DedupConfig) -> None:
+    if pair.s_task is None:
+        pair.decision = Decision.INSUFFICIENT
+        pair.reasons = ("TASK_MISSING",)
+    elif pair.s_task >= config.within_task_merge_threshold:
+        pair.decision = Decision.DUPLICATE
+        pair.reasons = ("WITHIN_TASK_MERGE_THRESHOLD",)
+    else:
+        pair.decision = Decision.DISTINCT
+        pair.reasons = ("WITHIN_TASK_BELOW_MERGE_THRESHOLD",)
+
+
 class PairwiseScorer:
     def __init__(
         self,
@@ -315,6 +327,11 @@ class PairwiseScorer:
         ]
         for pair, s_task in zip(pairs, task_scores):
             pair.s_task = s_task
+
+        if relation == "within_new":
+            for pair in pairs:
+                _classify_within_task(pair, self.config)
+            return pairs
 
         instruction_candidate_positions: List[int] = []
         for position, candidate in enumerate(candidates):
