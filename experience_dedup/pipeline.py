@@ -231,6 +231,19 @@ class ExperienceDedupPipeline:
             pair for pair in cross_pairs
             if pair.decision in (Decision.REVIEW, Decision.INSUFFICIENT)
         ]
+        review_pairs.extend(cross_reviews)
+        held_for_review_ids = set()
+        for pair in review_pairs:
+            pair.action = "held_for_review"
+            record_ids = (
+                (pair.left_id, pair.right_id)
+                if pair.relation == "within_new"
+                else (pair.left_id,)
+            )
+            for record_id in record_ids:
+                survivor_id = _resolve_alias(aliases, record_id)
+                if survivor_id in working_new:
+                    held_for_review_ids.add(survivor_id)
 
         high_by_new: Dict[str, List[PairScore]] = defaultdict(list)
         for pair in cross_high:
@@ -245,7 +258,8 @@ class ExperienceDedupPipeline:
             new_experience = working_new[new_id]
             matches = sorted(high_by_new.get(new_id, []), key=_pair_sort_key)
             if not matches:
-                retained_new.append(copy.deepcopy(new_experience.raw))
+                if new_id not in held_for_review_ids:
+                    retained_new.append(copy.deepcopy(new_experience.raw))
                 continue
 
             primary = matches[0]
@@ -275,8 +289,8 @@ class ExperienceDedupPipeline:
                 pair.merged_id = pair.left_id
                 pair.final_survivor_id = primary.right_id
             else:
-                pair.action = "new_experience_retained"
-        review_pairs.extend(cross_reviews)
+                pair.action = "held_for_review"
+        withheld_new_ids = held_for_review_ids - set(primary_match_by_new)
 
         library_updates: List[LibraryInstructionMerge] = []
         added_instruction_count = 0
@@ -318,6 +332,7 @@ class ExperienceDedupPipeline:
             },
             "output": {
                 "new_experiences": len(retained_new),
+                "held_for_review": len(withheld_new_ids),
                 "within_new_merged": len(original_new) - len(working_new),
                 "cross_file_duplicates": len(primary_match_by_new),
                 "library_updates": len(library_updates),

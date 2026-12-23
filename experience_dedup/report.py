@@ -968,7 +968,7 @@ const actionNames = {
   alternate_library_match: "备选库内匹配",
   skipped_already_merged: "已随其他合并处理",
   resolved_by_library_match: "已由主库内匹配解决",
-  new_experience_retained: "新经验保留"
+  held_for_review: "隔离待人工审核"
 };
 const reasonNames = {
   TASK_THRESHOLD: "task 达到门槛",
@@ -987,7 +987,7 @@ const reasonNames = {
 const viewMeta = {
   overview: ["去重总览看板", "输入规模、转化漏斗、判定分布与待复核工作量"],
   duplicates: ["高置信重复与合并血缘", "按最终幸存经验分组，支持检索与左右记录评分审计"],
-  review: ["人工复核工作台", "疑似与证据不足经验均保留原记录，支持多维筛选与快速翻页审阅"],
+  review: ["人工复核工作台", "疑似与证据不足经验统一隔离，不进入新增经验，支持多维筛选与快速翻页审阅"],
   library: ["库内经验 instructions 合并 Diff", "更新补丁仅供审计和应用，报告生成不会直接修改经验库"],
   quality: ["数据质量与运行参数", "定位输入缺失字段，查看分桶统计与完整运行配置快照"]
 };
@@ -1064,6 +1064,7 @@ const libIn = Number(input.library_experiences || 0);
 const newOut = Number(output.new_experiences || 0);
 const withinMerged = Number(output.within_new_merged || 0);
 const crossDup = Number(output.cross_file_duplicates || 0);
+const heldForReview = Number(output.held_for_review || 0);
 const totalMerged = withinMerged + crossDup;
 const issues = report.data_issues || {};
 const issueTotal = Object.values(issues).reduce((acc, v) => acc + Number(v || 0), 0);
@@ -1111,7 +1112,7 @@ const heroKpis = [
     tag: reviews.length ? "需人工确认" : "已清零",
     tagCls: reviews.length ? "orange" : "green",
     accent: reviews.length ? "orange" : "green",
-    subLeft: "疑似重复 / 证据不足",
+    subLeft: "疑似重复 / 证据不足 · 隔离 " + integer(heldForReview) + " 条",
     subRight: "进入工作台 →",
     ratio: pairs.length ? Math.min(100, (reviews.length / pairs.length) * 100) : 0,
     barCls: reviews.length ? "orange" : "green",
@@ -1142,6 +1143,7 @@ for (const item of heroKpis) {
 const subKpis = [
   ["文件内部合并经验", integer(withinMerged), "duplicates"],
   ["跨文件合并进库", integer(crossDup), "duplicates"],
+  ["隔离待审核新经验", integer(heldForReview), "review"],
   ["触发更新库内经验", integer(output.library_updates), "library"],
   ["库内新增 instructions", integer(output.library_instructions_added), "library"]
 ];
@@ -1160,7 +1162,8 @@ const funnelSteps = [
   { label: "1. 新经验输入", sub: "原始待处理批次", val: newIn, cls: "s1", note: "基准 100%" },
   { label: "2. 内部去重后幸存", sub: "剔除内部合并 -" + integer(withinMerged), val: afterWithin, cls: "s2", note: pct(afterWithin, newIn) + " 留存" },
   { label: "3. 跨库命中合并", sub: "合入已有经验库", val: crossDup, cls: "s3", note: "占输入 " + pct(crossDup, newIn) },
-  { label: "4. 最终新增经验", sub: "写入/输出新经验", val: newOut, cls: "s4", note: "净留存 " + pct(newOut, newIn) }
+  { label: "4. 疑似经验隔离", sub: "待人工审核，不进入新增", val: heldForReview, cls: "s3", note: "占输入 " + pct(heldForReview, newIn) },
+  { label: "5. 最终新增经验", sub: "仅输出无重复且无疑似的经验", val: newOut, cls: "s4", note: "净留存 " + pct(newOut, newIn) }
 ];
 for (const st of funnelSteps) {
   const row = node("div", "funnel-step");
