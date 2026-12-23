@@ -38,14 +38,16 @@ class _PlainProgressBar:
         if self.closed:
             return
         now = time.monotonic()
-        if not force and now - self.last_refresh < self.mininterval and self.n < self.total:
-            return
         self.last_refresh = now
         elapsed = max(0.0, now - self.started)
         percent = self.n / self.total * 100 if self.total else 0.0
         filled = int(percent / 100 * 24)
         rate = self.n / elapsed if self.n and elapsed else None
-        remaining = (self.total - self.n) / rate if rate else None
+        remaining = (
+            0.0
+            if self.total and self.n >= self.total
+            else (self.total - self.n) / rate if rate else None
+        )
         rate_text = f"{rate:.2f}{self.unit}/s" if rate is not None else "—"
         text = (
             f"\r{self.desc}: {percent:3.0f}%|{'█' * filled}{' ' * (24 - filled)}| "
@@ -54,6 +56,15 @@ class _PlainProgressBar:
             f"{rate_text}{self.postfix}]"
         )
         print(text, end="", file=sys.stderr, flush=True)
+
+    def reset(self, total=None):
+        if total is not None:
+            self.total = total
+        self.n = 0
+        self.postfix = ""
+        self.started = time.monotonic()
+        self.last_refresh = 0.0
+        self.refresh(force=True)
 
     def close(self):
         if self.closed:
@@ -97,21 +108,34 @@ _EMBEDDING_PHASE_NAMES = {
 
 class TqdmProgress:
     def __init__(self) -> None:
-        self.overall = tqdm(
+        self.bar = tqdm(
             total=5,
             desc="经验去重 [准备输入]",
             unit="阶段",
-            position=0,
             leave=True,
             dynamic_ncols=True,
-            mininterval=0.1,
+            mininterval=0.2,
             bar_format=_OVERALL_BAR_FORMAT,
         )
-        self.batch: Optional[Any] = None
+
+    def _reset(
+        self,
+        total: int,
+        description: str,
+        unit: str,
+        bar_format: str,
+    ) -> None:
+        self.bar.bar_format = bar_format
+        self.bar.unit = unit
+        self.bar.set_description(description)
+        self.bar.set_postfix()
+        self.bar.reset(total=total)
 
     def on_event(self, event: Dict[str, Any], state: Dict[str, Any]) -> None:
         event_name = event.get("event")
         phase = str(event.get("phase", ""))
+        current_step = int(state.get("current_step", 0))
+        total_steps = int(state.get("total_steps", 5))
         if event_name in {
             "run_started",
             "run_resumed",
@@ -119,51 +143,42 @@ class TqdmProgress:
             "run_completed",
             "run_failed",
         }:
-            self._close_batch()
-            self.overall.n = min(
-                int(state.get("current_step", 0)),
-                int(state.get("total_steps", 5)),
-            )
             phase_name = "失败" if event_name == "run_failed" else _PHASE_NAMES.get(phase, phase)
-            self.overall.set_description(f"经验去重 [{phase_name}]")
-            self.overall.refresh()
+            self._reset(
+                total_steps,
+                f"经验去重 [{phase_name}]",
+                "阶段",
+                _OVERALL_BAR_FORMAT,
+            )
+            self.bar.n = min(current_step, total_steps)
+            self.bar.refresh()
 
         if event_name == "embedding_started":
-            self._close_batch()
             embedding = state.get("embedding") or {}
             total_batches = int(embedding.get("total_batches", 0))
             if total_batches:
-                self.batch = tqdm(
-                    total=total_batches,
-                    desc=_EMBEDDING_PHASE_NAMES.get(phase, phase),
-                    unit="批",
-                    position=1,
-                    leave=False,
-                    dynamic_ncols=True,
-                    mininterval=0.1,
-                    bar_format=_BATCH_BAR_FORMAT,
+                phase_name = _EMBEDDING_PHASE_NAMES.get(phase, phase)
+                self._reset(
+                    total_batches,
+                    f"经验去重 [总进度 {current_step}/{total_steps}] {phase_name}",
+                    "批",
+                    _BATCH_BAR_FORMAT,
                 )
-                self.batch.set_postfix(
+                self.bar.set_postfix(
                     缓存=f"{embedding.get('cached_texts', 0)}/{embedding.get('total_texts', 0)}",
                     待计算=embedding.get("missing_texts", 0),
                 )
-                self.batch.refresh()
+            else:
+                self.bar.set_postfix(Embedding="全部命中缓存")
+            self.bar.refresh()
 
         if event_name == "embedding_batch_saved":
             embedding = state.get("embedding") or {}
-            if self.batch is not None:
-                self.batch.n = int(embedding.get("completed_batches", 0))
-                self.batch.set_postfix(
-                    缓存=f"{embedding.get('cached_texts', 0)}/{embedding.get('total_texts', 0)}"
-                )
-                self.batch.refresh()
-            self.overall.refresh()
-
-    def _close_batch(self) -> None:
-        if self.batch is not None:
-            self.batch.close()
-            self.batch = None
+            self.bar.n = int(embedding.get("completed_batches", 0))
+            self.bar.set_postfix(
+                缓存=f"{embedding.get('cached_texts', 0)}/{embedding.get('total_texts', 0)}"
+            )
+            self.bar.refresh()
 
     def close(self) -> None:
-        self._close_batch()
-        self.overall.close()
+        self.bar.close()
