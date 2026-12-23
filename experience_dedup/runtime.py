@@ -160,6 +160,7 @@ class DedupRuntime:
         new_source_name: str,
         library_source_name: str,
         resume: bool,
+        console: Any = None,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.checkpoint_dir = self.output_dir / "checkpoints"
@@ -170,6 +171,7 @@ class DedupRuntime:
         self.embedding_path = self.output_dir / EMBEDDING_CACHE_FILE
         self.config = config
         self.resume = resume
+        self.console = console
         self.cached_embeddings: Dict[str, List[float]] = {}
         self.fingerprint = self._fingerprint(
             new_records,
@@ -438,3 +440,5 @@ class DedupRuntime:
             self.progress_path,
             lambda output_file: output_file.write(render_progress_html(self.state)),
         )
+        if self.console is not None:
+            self.console.on_event(event_payload, self.state)

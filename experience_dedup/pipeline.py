@@ -361,8 +361,14 @@ async def deduplicate_experiences(
     output_dir: str | Path | None = None,
     apply: bool = False,
     resume: bool = True,
+    show_progress: bool = False,
 ) -> DedupResult:
     resolved_config = config or DedupConfig()
+    console = None
+    if output_dir is not None and show_progress:
+        from .console import TqdmProgress
+
+        console = TqdmProgress()
     runtime = (
         DedupRuntime(
             output_dir,
@@ -372,14 +378,15 @@ async def deduplicate_experiences(
             new_source_name,
             library_source_name,
             resume,
+            console,
         )
         if output_dir is not None
         else None
     )
-    if runtime is not None:
-        runtime.start()
     owns_embedding_client = embedding_client is None
     try:
+        if runtime is not None:
+            runtime.start()
         if embedding_client is None:
             from openai import AsyncOpenAI
 
@@ -404,14 +411,19 @@ async def deduplicate_experiences(
                 "progress_html": "progress.html",
                 "resume_enabled": resume,
                 "run_count": runtime.state["run_count"],
+                "console_progress": console is not None,
             }
             write_outputs(result, output_dir, apply=apply)
             runtime.complete(result.report)
         return result
     except BaseException as error:
-        if runtime is not None:
+        if runtime is not None and runtime.state["run_count"] > 0:
             runtime.fail(error)
         raise
     finally:
-        if owns_embedding_client and embedding_client is not None:
-            await embedding_client.close()
+        try:
+            if owns_embedding_client and embedding_client is not None:
+                await embedding_client.close()
+        finally:
+            if console is not None:
+                console.close()
