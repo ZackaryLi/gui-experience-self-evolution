@@ -621,7 +621,7 @@ dialog::backdrop{background:rgba(15,23,42,.58);backdrop-filter:blur(2px)}
       </button>
       <button class="nav-item" data-view="library" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v18M3 12h18"/><rect x="3" y="3" width="18" height="18" rx="3"/></svg>
-        <span>指令合并 Diff</span>
+        <span>跨库只读检查</span>
         <span class="nav-badge green" id="badge-library">0</span>
       </button>
       <button class="nav-item" data-view="quality" type="button">
@@ -785,7 +785,7 @@ dialog::backdrop{background:rgba(15,23,42,.58);backdrop-filter:blur(2px)}
 
       <!-- VIEW 4: LIBRARY DIFF -->
       <section class="view" id="view-library">
-        <div class="view-banner"><h2>库内经验 instructions 合并 Diff</h2><span>更新补丁仅供审计和应用，不直接修改经验库</span></div>
+        <div class="view-banner"><h2>跨库只读检查</h2><span>跨库只标注重复并排除新增，不合并、不修改、不取舍库内经验</span></div>
         <div class="filter-bar">
           <input id="lib-search" type="search" placeholder="搜索库内经验 ID、来源新经验 ID 或新增指令内容...">
           <button type="button" class="btn sm" id="lib-expand-all">全部展开</button>
@@ -964,10 +964,9 @@ const relationNames = { within_new: "新经验内部", new_to_library: "新经�
 const decisionNames = { duplicate: "高置信重复", review: "疑似重复", distinct: "不重复", insufficient: "证据不足" };
 const actionNames = {
   merged_within_new: "文件内部已合并",
-  merged_into_library: "已合并进经验库",
-  alternate_library_match: "备选库内匹配",
+  duplicate_in_library: "与库内经验重复（仅标注）",
+  covered_by_library_duplicate: "该新经验已存在库内高置信重复",
   skipped_already_merged: "已随其他合并处理",
-  resolved_by_library_match: "已由主库内匹配解决",
   held_for_review: "隔离待人工审核"
 };
 const reasonNames = {
@@ -988,7 +987,7 @@ const viewMeta = {
   overview: ["去重总览看板", "输入规模、转化漏斗、判定分布与待复核工作量"],
   duplicates: ["高置信重复与合并血缘", "按最终幸存经验分组，支持检索与左右记录评分审计"],
   review: ["人工复核工作台", "疑似与证据不足经验统一隔离，不进入新增经验，支持多维筛选与快速翻页审阅"],
-  library: ["库内经验 instructions 合并 Diff", "更新补丁仅供审计和应用，报告生成不会直接修改经验库"],
+  library: ["跨库只读检查", "跨库只标注重复并排除新增，不合并、不修改、不取舍库内经验"],
   quality: ["数据质量与运行参数", "定位输入缺失字段，查看分桶统计与完整运行配置快照"]
 };
 
@@ -1065,12 +1064,11 @@ const newOut = Number(output.new_experiences || 0);
 const withinMerged = Number(output.within_new_merged || 0);
 const crossDup = Number(output.cross_file_duplicates || 0);
 const heldForReview = Number(output.held_for_review || 0);
-const totalMerged = withinMerged + crossDup;
 const issues = report.data_issues || {};
 const issueTotal = Object.values(issues).reduce((acc, v) => acc + Number(v || 0), 0);
 
 $("topbar-chip").textContent =
-  "输入 " + integer(newIn) + " · 新增 " + integer(newOut) + " · 合并 " + integer(totalMerged) + " · 复核 " + integer(reviews.length);
+  "输入 " + integer(newIn) + " · 新增 " + integer(newOut) + " · 合并 " + integer(withinMerged) + " · 复核 " + integer(reviews.length);
 
 /* --- Hero KPI Cards & Sub KPI Strip --- */
 const heroKpis = [
@@ -1096,14 +1094,14 @@ const heroKpis = [
     barCls: "green"
   },
   {
-    label: "自动高置信合并",
-    value: integer(totalMerged),
-    tag: "合并率 " + pct(totalMerged, newIn),
+    label: "高置信重复处置",
+    value: integer(withinMerged + crossDup),
+    tag: "处置率 " + pct(withinMerged + crossDup, newIn),
     tagCls: "blue",
     accent: "blue",
-    subLeft: "内部 " + integer(withinMerged) + " · 跨库 " + integer(crossDup),
-    subRight: "查看血缘 →",
-    ratio: newIn ? Math.min(100, (totalMerged / newIn) * 100) : 0,
+    subLeft: "内部合并 " + integer(withinMerged) + " · 跨库标注 " + integer(crossDup),
+    subRight: "查看明细 →",
+    ratio: newIn ? Math.min(100, ((withinMerged + crossDup) / newIn) * 100) : 0,
     target: "duplicates"
   },
   {
@@ -1142,10 +1140,10 @@ for (const item of heroKpis) {
 
 const subKpis = [
   ["文件内部合并经验", integer(withinMerged), "duplicates"],
-  ["跨文件合并进库", integer(crossDup), "duplicates"],
+  ["跨库重复（仅标注）", integer(crossDup), "duplicates"],
   ["隔离待审核新经验", integer(heldForReview), "review"],
-  ["触发更新库内经验", integer(output.library_updates), "library"],
-  ["库内新增 instructions", integer(output.library_instructions_added), "library"]
+  ["库内经验变更", 0, "library"],
+  ["库内 instructions 变更", 0, "library"]
 ];
 for (const [label, value, target] of subKpis) {
   const el = node("div", "sub-kpi" + (target ? " clickable" : ""));
@@ -1161,7 +1159,7 @@ $("funnel-rate-badge").textContent = "净留存率 " + pct(newOut, newIn);
 const funnelSteps = [
   { label: "1. 新经验输入", sub: "原始待处理批次", val: newIn, cls: "s1", note: "基准 100%" },
   { label: "2. 内部去重后幸存", sub: "剔除内部合并 -" + integer(withinMerged), val: afterWithin, cls: "s2", note: pct(afterWithin, newIn) + " 留存" },
-  { label: "3. 跨库命中合并", sub: "合入已有经验库", val: crossDup, cls: "s3", note: "占输入 " + pct(crossDup, newIn) },
+  { label: "3. 跨库重复排除", sub: "仅标注，不修改经验库", val: crossDup, cls: "s3", note: "占输入 " + pct(crossDup, newIn) },
   { label: "4. 疑似经验隔离", sub: "待人工审核，不进入新增", val: heldForReview, cls: "s3", note: "占输入 " + pct(heldForReview, newIn) },
   { label: "5. 最终新增经验", sub: "仅输出无重复且无疑似的经验", val: newOut, cls: "s4", note: "净留存 " + pct(newOut, newIn) }
 ];
@@ -1512,7 +1510,7 @@ function findRecord(id) {
 function buildDuplicateGroups() {
   const redirects = new Map();
   for (const p of high) {
-    if ((p.action === "merged_within_new" || p.action === "merged_into_library") && p.merged_id && (p.final_survivor_id || p.kept_id)) {
+    if (p.action === "merged_within_new" && p.merged_id && (p.final_survivor_id || p.kept_id)) {
       redirects.set(p.merged_id, p.final_survivor_id || p.kept_id);
     }
   }
@@ -1603,7 +1601,7 @@ function renderDuplicateGroups() {
       tr.appendChild(node("td", "mono", p.right_id));
       tr.appendChild(node("td", "", relationNames[p.relation] || p.relation));
       const actTd = node("td");
-      actTd.appendChild(badge(actionNames[p.action] || p.action || "—", p.action === "merged_into_library" ? "blue" : "green"));
+      actTd.appendChild(badge(actionNames[p.action] || p.action || "—", p.action === "duplicate_in_library" ? "blue" : "green"));
       tr.appendChild(actTd);
       const tTd = node("td", "num");
       tTd.appendChild(scoreBarNode(p.S_task, 4));
@@ -1878,7 +1876,7 @@ if (!Object.keys(issues).length) {
   $("data-issues").appendChild(wrap);
 }
 
-kv($("run-info"), "运行模式", isApply ? "apply（输出更新补丁）" : (report.mode || "report_only") + "（仅审计）");
+kv($("run-info"), "运行模式", isApply ? "apply（输出筛选结果）" : (report.mode || "report_only") + "（仅审计）");
 kv($("run-info"), "开始时间", report.started_at || "—");
 kv($("run-info"), "运行耗时", fmt(report.duration_seconds, 3) + " 秒");
 kv($("run-info"), "参数版本", report.parameter_version || "—");

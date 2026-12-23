@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +14,6 @@ from .models import (
     DedupResult,
     Experience,
     ExperienceDataError,
-    LibraryInstructionMerge,
     PairScore,
 )
 from .normalize import (
@@ -184,9 +183,6 @@ class ExperienceDedupPipeline:
 
         working_new = {item.record_id: item for item in original_new}
         aliases: Dict[str, str] = {}
-        lineage: Dict[str, set[str]] = {
-            item.record_id: {item.record_id} for item in original_new
-        }
         for pair in within_high:
             left = working_new.get(pair.left_id)
             right = working_new.get(pair.right_id)
@@ -199,7 +195,6 @@ class ExperienceDedupPipeline:
             working_new[keeper.record_id] = merged
             del working_new[donor.record_id]
             aliases[donor.record_id] = keeper.record_id
-            lineage[keeper.record_id].update(lineage.pop(donor.record_id))
             pair.action = "merged_within_new"
             pair.kept_id = keeper.record_id
             pair.merged_id = donor.record_id
@@ -207,7 +202,19 @@ class ExperienceDedupPipeline:
             if pair.kept_id:
                 pair.final_survivor_id = _resolve_alias(aliases, pair.kept_id)
 
-        survivors = [working_new[key] for key in sorted(working_new)]
+        held_for_review_ids = set()
+        for pair in review_pairs:
+            pair.action = "held_for_review"
+            for record_id in (pair.left_id, pair.right_id):
+                survivor_id = _resolve_alias(aliases, record_id)
+                if survivor_id in working_new:
+                    held_for_review_ids.add(survivor_id)
+
+        survivors = [
+            working_new[key]
+            for key in sorted(working_new)
+            if key not in held_for_review_ids
+        ]
         cross_candidates = build_cross_candidates(survivors, original_library)
         cross_pairs = self._load_pairs("new_to_library", survivors, original_library)
         if cross_pairs is None:
@@ -231,96 +238,28 @@ class ExperienceDedupPipeline:
             pair for pair in cross_pairs
             if pair.decision in (Decision.REVIEW, Decision.INSUFFICIENT)
         ]
-        review_pairs.extend(cross_reviews)
-        held_for_review_ids = set()
-        for pair in review_pairs:
-            pair.action = "held_for_review"
-            record_ids = (
-                (pair.left_id, pair.right_id)
-                if pair.relation == "within_new"
-                else (pair.left_id,)
-            )
-            for record_id in record_ids:
-                survivor_id = _resolve_alias(aliases, record_id)
-                if survivor_id in working_new:
-                    held_for_review_ids.add(survivor_id)
-
-        high_by_new: Dict[str, List[PairScore]] = defaultdict(list)
+        library_duplicate_new_ids = {pair.left_id for pair in cross_high}
         for pair in cross_high:
-            high_by_new[pair.left_id].append(pair)
-
-        working_library = {item.record_id: item for item in original_library}
-        library_sources: Dict[str, set[str]] = defaultdict(set)
-        library_matches: Dict[str, List[PairScore]] = defaultdict(list)
-        retained_new: List[Dict[str, Any]] = []
-        primary_match_by_new: Dict[str, PairScore] = {}
-        for new_id in sorted(working_new):
-            new_experience = working_new[new_id]
-            matches = sorted(high_by_new.get(new_id, []), key=_pair_sort_key)
-            if not matches:
-                if new_id not in held_for_review_ids:
-                    retained_new.append(copy.deepcopy(new_experience.raw))
-                continue
-
-            primary = matches[0]
-            primary_match_by_new[new_id] = primary
-            for match in matches:
-                match.merged_id = new_id
-                match.kept_id = match.right_id
-                match.final_survivor_id = match.right_id
-                match.action = (
-                    "merged_into_library"
-                    if match is primary
-                    else "alternate_library_match"
-                )
-            library_experience = working_library[primary.right_id]
-            working_library[primary.right_id] = _merge_instructions_into_experience(
-                library_experience,
-                new_experience,
-            )
-            library_sources[primary.right_id].update(lineage[new_id])
-            library_matches[primary.right_id].append(primary)
-
+            pair.action = "duplicate_in_library"
         for pair in cross_reviews:
-            primary = primary_match_by_new.get(pair.left_id)
-            if primary is not None:
-                pair.action = "resolved_by_library_match"
-                pair.kept_id = primary.right_id
-                pair.merged_id = pair.left_id
-                pair.final_survivor_id = primary.right_id
+            if pair.left_id in library_duplicate_new_ids:
+                pair.action = "covered_by_library_duplicate"
             else:
                 pair.action = "held_for_review"
-        withheld_new_ids = held_for_review_ids - set(primary_match_by_new)
+                held_for_review_ids.add(pair.left_id)
+        review_pairs.extend(cross_reviews)
 
-        library_updates: List[LibraryInstructionMerge] = []
-        added_instruction_count = 0
-        for library_id in sorted(library_sources):
-            original = working_library[library_id]
-            original_by_id = next(item for item in original_library if item.record_id == library_id)
-            original_normalized = set(original_by_id.normalized_instructions)
-            added = tuple(
-                instruction
-                for instruction, normalized in zip(
-                    original.instructions,
-                    original.normalized_instructions,
-                )
-                if normalized not in original_normalized
-            )
-            added_instruction_count += len(added)
-            library_updates.append(LibraryInstructionMerge(
-                library_experience_id=library_id,
-                library_source_ref=original.source_ref,
-                source_new_experience_ids=tuple(sorted(library_sources[library_id])),
-                added_instructions=added,
-                merged_instructions=original.instructions,
-                matches=library_matches[library_id],
-                parameter_version=self.config.parameter_version,
-            ))
+        retained_new = [
+            copy.deepcopy(working_new[new_id].raw)
+            for new_id in sorted(working_new)
+            if new_id not in held_for_review_ids
+            and new_id not in library_duplicate_new_ids
+        ]
+        library_updates = []
 
         high_pairs = within_high + cross_high
         high_pairs.sort(key=lambda pair: (pair.relation, *_pair_sort_key(pair)))
         review_pairs.sort(key=lambda pair: (pair.relation, pair.left_id, pair.right_id))
-        library_updates.sort(key=lambda item: item.library_experience_id)
         report = {
             "started_at": started_at.isoformat(),
             "duration_seconds": round(time.perf_counter() - started, 6),
@@ -332,11 +271,11 @@ class ExperienceDedupPipeline:
             },
             "output": {
                 "new_experiences": len(retained_new),
-                "held_for_review": len(withheld_new_ids),
+                "held_for_review": len(held_for_review_ids),
                 "within_new_merged": len(original_new) - len(working_new),
-                "cross_file_duplicates": len(primary_match_by_new),
-                "library_updates": len(library_updates),
-                "library_instructions_added": added_instruction_count,
+                "cross_file_duplicates": len(library_duplicate_new_ids),
+                "library_updates": 0,
+                "library_instructions_added": 0,
             },
             "candidate_pairs": {
                 "within_new": len(within_candidates),

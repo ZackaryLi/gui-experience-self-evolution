@@ -34,7 +34,7 @@ class DedupConfig:
     pair_block_size: int = 512
     embedding_batch_size: int = 64
     normalization_version: str = "1"
-    parameter_version: str = "v2.1"
+    parameter_version: str = "v2.2"
 
     def __post_init__(self) -> None:
         if self.task_weight < 0 or self.instruction_weight < 0:
