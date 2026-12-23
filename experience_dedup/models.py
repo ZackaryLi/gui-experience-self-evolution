@@ -21,10 +21,10 @@ class Decision(str, Enum):
 class DedupConfig:
     model: str = "bge-m3"
     instruction_hit_threshold: float = 0.85
-    task_weight: float = 0.65
-    instruction_weight: float = 0.35
-    task_threshold: float = 0.78
-    duplicate_threshold: float = 0.80
+    task_weight: float = 0.85
+    instruction_weight: float = 0.15
+    task_threshold: float = 0.80
+    duplicate_threshold: float = 0.83
     review_threshold: float = 0.70
     task_review_threshold: float = 0.90
     content_guard_enabled: bool = False
@@ -34,7 +34,7 @@ class DedupConfig:
     pair_block_size: int = 512
     embedding_batch_size: int = 64
     normalization_version: str = "1"
-    parameter_version: str = "v2.0"
+    parameter_version: str = "v2.1"
 
     def __post_init__(self) -> None:
         if self.task_weight < 0 or self.instruction_weight < 0:

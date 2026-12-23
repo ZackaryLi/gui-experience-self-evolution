@@ -21,8 +21,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--content-guard", action="store_true", help="高置信对 content 明显不一致时降级为疑似")
     parser.add_argument("--content-guard-missing-review", action="store_true", help="启用保护时，content 缺失也降级为疑似")
     parser.add_argument("--instruction-hit-threshold", type=float, default=0.85)
-    parser.add_argument("--task-threshold", type=float, default=0.78)
-    parser.add_argument("--duplicate-threshold", type=float, default=0.80)
+    parser.add_argument("--task-threshold", type=float, default=0.80)
+    parser.add_argument("--duplicate-threshold", type=float, default=0.83)
     parser.add_argument("--review-threshold", type=float, default=0.70)
     parser.add_argument("--task-review-threshold", type=float, default=0.90)
     return parser
