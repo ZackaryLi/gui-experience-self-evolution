@@ -6,6 +6,7 @@ import numpy as np
 
 from .models import CandidatePair, Decision, DedupConfig, Experience, PairScore
 from .normalize import normalize_embedding_text
+from .runtime import DedupRuntime
 
 
 class EmbeddingError(RuntimeError):
@@ -30,13 +31,23 @@ async def _embed_texts(
     texts: Sequence[str],
     model: str,
     batch_size: int,
+    runtime: Optional[DedupRuntime] = None,
+    phase: str = "",
 ) -> Dict[str, np.ndarray]:
     unique_texts = sorted({text for text in texts if text})
     if not unique_texts:
         return {}
-    vectors: Dict[str, np.ndarray] = {}
-    for start in range(0, len(unique_texts), batch_size):
-        batch_texts = unique_texts[start:start + batch_size]
+    cached = runtime.cached_embeddings if runtime is not None else {}
+    vectors: Dict[str, np.ndarray] = {
+        text: np.asarray(cached[text], dtype=np.float32)
+        for text in unique_texts
+        if text in cached
+    }
+    missing_texts = [text for text in unique_texts if text not in vectors]
+    if runtime is not None:
+        runtime.embedding_started(phase, len(unique_texts), len(vectors), batch_size)
+    for batch_index, start in enumerate(range(0, len(missing_texts), batch_size), start=1):
+        batch_texts = missing_texts[start:start + batch_size]
         response = await embedding_client.embeddings.create(
             input=batch_texts,
             model=model,
@@ -46,8 +57,19 @@ async def _embed_texts(
             raise EmbeddingError("Embedding 返回数量与输入数量不一致")
         if [item.index for item in data] != list(range(len(batch_texts))):
             raise EmbeddingError("Embedding 返回索引与输入顺序不一致")
-        for text, item in zip(batch_texts, data):
-            vectors[text] = np.asarray(item.embedding, dtype=np.float32)
+        batch_vectors = [
+            np.asarray(item.embedding, dtype=np.float32)
+            for item in data
+        ]
+        for text, vector in zip(batch_texts, batch_vectors):
+            vectors[text] = vector
+        if runtime is not None:
+            runtime.save_embeddings(
+                phase,
+                batch_texts,
+                [vector.tolist() for vector in batch_vectors],
+                batch_index,
+            )
     return _normalized_vector_map(vectors)
 
 
@@ -232,9 +254,15 @@ def _classify(
 
 
 class PairwiseScorer:
-    def __init__(self, embedding_client: Any, config: DedupConfig) -> None:
+    def __init__(
+        self,
+        embedding_client: Any,
+        config: DedupConfig,
+        runtime: Optional[DedupRuntime] = None,
+    ) -> None:
         self.embedding_client = embedding_client
         self.config = config
+        self.runtime = runtime
         self.stats = {
             "candidate_pairs": 0,
             "instruction_pairs_computed": 0,
@@ -248,6 +276,13 @@ class PairwiseScorer:
         candidates: Sequence[CandidatePair],
         relation: str,
     ) -> List[PairScore]:
+        if self.runtime is not None:
+            self.runtime.phase(
+                relation,
+                f"开始 {relation} 评分，共 {len(candidates)} 个候选经验对",
+                1 if relation == "within_new" else 3,
+                candidates=len(candidates),
+            )
         if not candidates:
             return []
         self.stats["candidate_pairs"] += len(candidates)
@@ -258,6 +293,8 @@ class PairwiseScorer:
             task_texts,
             self.config.model,
             self.config.embedding_batch_size,
+            self.runtime,
+            f"{relation}.task",
         )
         task_scores = _task_similarities(
             left_records,
@@ -311,6 +348,8 @@ class PairwiseScorer:
             instruction_texts,
             self.config.model,
             self.config.embedding_batch_size,
+            self.runtime,
+            f"{relation}.instructions",
         )
 
         for position in instruction_candidate_positions:

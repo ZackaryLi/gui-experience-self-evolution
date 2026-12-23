@@ -8,7 +8,7 @@ from typing import Optional, Sequence
 
 from .models import DedupConfig
 from .pipeline import deduplicate_experiences
-from .storage import read_jsonl, write_outputs
+from .storage import read_jsonl
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -18,6 +18,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", required=True, help="去重产物目录")
     parser.add_argument("--model", default="bge-m3")
     parser.add_argument("--apply", action="store_true", help="生成去重后新增经验和库内指令更新产物")
+    parser.add_argument("--no-resume", action="store_true", help="清空当前目录检查点并重新计算")
     parser.add_argument("--content-guard", action="store_true", help="高置信对 content 明显不一致时降级为疑似")
     parser.add_argument("--content-guard-missing-review", action="store_true", help="启用保护时，content 缺失也降级为疑似")
     parser.add_argument("--instruction-hit-threshold", type=float, default=0.85)
@@ -51,8 +52,10 @@ async def _run(args: argparse.Namespace) -> dict:
         config=config,
         new_source_name=str(Path(args.new)),
         library_source_name=str(Path(args.library)) if args.library else "library",
+        output_dir=args.output_dir,
+        apply=args.apply,
+        resume=not args.no_resume,
     )
-    write_outputs(result, args.output_dir, apply=args.apply)
     return result.report
 
 

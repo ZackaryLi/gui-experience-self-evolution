@@ -5,6 +5,7 @@ import time
 from collections import Counter, defaultdict
 from dataclasses import asdict, replace
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .models import (
@@ -12,6 +13,7 @@ from .models import (
     DedupConfig,
     DedupResult,
     Experience,
+    ExperienceDataError,
     LibraryInstructionMerge,
     PairScore,
 )
@@ -23,6 +25,8 @@ from .normalize import (
     prepare_experiences,
 )
 from .scoring import PairwiseScorer, content_nodes
+from .runtime import DedupRuntime
+from .storage import write_outputs
 
 
 def _merge_instructions_into_experience(keeper: Experience, donor: Experience) -> Experience:
@@ -96,9 +100,41 @@ def _resolve_alias(aliases: Dict[str, str], record_id: str) -> str:
 
 
 class ExperienceDedupPipeline:
-    def __init__(self, embedding_client: Any, config: Optional[DedupConfig] = None) -> None:
+    def __init__(
+        self,
+        embedding_client: Any,
+        config: Optional[DedupConfig] = None,
+        runtime: Optional[DedupRuntime] = None,
+    ) -> None:
         self.config = config or DedupConfig()
-        self.scorer = PairwiseScorer(embedding_client, self.config)
+        self.runtime = runtime
+        self.scorer = PairwiseScorer(embedding_client, self.config, runtime)
+
+    def _load_pairs(
+        self,
+        relation: str,
+        left_records: Sequence[Experience],
+        right_records: Sequence[Experience],
+    ) -> Optional[List[PairScore]]:
+        if self.runtime is None:
+            return None
+        checkpoint = self.runtime.load_pairs(relation)
+        if checkpoint is None:
+            return None
+        pairs, scoring_stats = checkpoint
+        left_by_id = {item.record_id: item for item in left_records}
+        right_by_id = {item.record_id: item for item in right_records}
+        for pair in pairs:
+            left = left_by_id.get(pair.left_id)
+            right = right_by_id.get(pair.right_id)
+            if left is None or right is None:
+                raise ExperienceDataError(
+                    f"检查点经验对无法映射到当前输入: {pair.left_id}, {pair.right_id}"
+                )
+            pair.left_record = left.raw
+            pair.right_record = right.raw
+        self.scorer.stats = scoring_stats
+        return pairs
 
     async def adeduplicate(
         self,
@@ -113,12 +149,23 @@ class ExperienceDedupPipeline:
         original_library = prepare_experiences(library_records, library_source_name)
 
         within_candidates = build_within_candidates(original_new)
-        within_pairs = await self.scorer.score_candidates(
-            original_new,
-            original_new,
-            within_candidates,
-            "within_new",
-        )
+        within_pairs = self._load_pairs("within_new", original_new, original_new)
+        if within_pairs is None:
+            within_pairs = await self.scorer.score_candidates(
+                original_new,
+                original_new,
+                within_candidates,
+                "within_new",
+            )
+            if self.runtime is not None:
+                self.runtime.save_pairs("within_new", within_pairs, self.scorer.stats)
+        elif self.runtime is not None:
+            self.runtime.phase(
+                "within_new",
+                f"已恢复批次内评分检查点，共 {len(within_pairs)} 个经验对",
+                1,
+                restored=True,
+            )
         within_high = sorted(
             [pair for pair in within_pairs if pair.decision == Decision.DUPLICATE],
             key=_pair_sort_key,
@@ -127,6 +174,13 @@ class ExperienceDedupPipeline:
             pair for pair in within_pairs
             if pair.decision in (Decision.REVIEW, Decision.INSUFFICIENT)
         ]
+        if self.runtime is not None:
+            self.runtime.phase(
+                "within_merge",
+                f"执行批次内确定性合并，高置信经验对 {len(within_high)} 个",
+                2,
+                high_confidence_pairs=len(within_high),
+            )
 
         working_new = {item.record_id: item for item in original_new}
         aliases: Dict[str, str] = {}
@@ -155,12 +209,23 @@ class ExperienceDedupPipeline:
 
         survivors = [working_new[key] for key in sorted(working_new)]
         cross_candidates = build_cross_candidates(survivors, original_library)
-        cross_pairs = await self.scorer.score_candidates(
-            survivors,
-            original_library,
-            cross_candidates,
-            "new_to_library",
-        )
+        cross_pairs = self._load_pairs("new_to_library", survivors, original_library)
+        if cross_pairs is None:
+            cross_pairs = await self.scorer.score_candidates(
+                survivors,
+                original_library,
+                cross_candidates,
+                "new_to_library",
+            )
+            if self.runtime is not None:
+                self.runtime.save_pairs("new_to_library", cross_pairs, self.scorer.stats)
+        elif self.runtime is not None:
+            self.runtime.phase(
+                "new_to_library",
+                f"已恢复跨文件评分检查点，共 {len(cross_pairs)} 个经验对",
+                3,
+                restored=True,
+            )
         cross_high = [pair for pair in cross_pairs if pair.decision == Decision.DUPLICATE]
         cross_reviews = [
             pair for pair in cross_pairs
@@ -272,7 +337,10 @@ class ExperienceDedupPipeline:
             },
             "data_issues": _data_issues(original_new, original_library),
             "scoring": dict(self.scorer.stats),
-            "embedding": {"model": self.config.model},
+            "embedding": {
+                "model": self.config.model,
+                "cached_texts": len(self.runtime.cached_embeddings) if self.runtime else 0,
+            },
         }
         return DedupResult(
             new_records=retained_new,
@@ -290,25 +358,60 @@ async def deduplicate_experiences(
     config: Optional[DedupConfig] = None,
     new_source_name: str = "new",
     library_source_name: str = "library",
+    output_dir: str | Path | None = None,
+    apply: bool = False,
+    resume: bool = True,
 ) -> DedupResult:
-    owns_embedding_client = embedding_client is None
-    if embedding_client is None:
-        from openai import AsyncOpenAI
-
-        from .config import EMBEDDING_BASE_URL, EMBEDDING_TOKEN
-
-        embedding_client = AsyncOpenAI(
-            api_key=EMBEDDING_TOKEN,
-            base_url=EMBEDDING_BASE_URL,
+    resolved_config = config or DedupConfig()
+    runtime = (
+        DedupRuntime(
+            output_dir,
+            new_records,
+            library_records,
+            resolved_config,
+            new_source_name,
+            library_source_name,
+            resume,
         )
+        if output_dir is not None
+        else None
+    )
+    if runtime is not None:
+        runtime.start()
+    owns_embedding_client = embedding_client is None
     try:
-        pipeline = ExperienceDedupPipeline(embedding_client, config)
-        return await pipeline.adeduplicate(
+        if embedding_client is None:
+            from openai import AsyncOpenAI
+
+            from .config import EMBEDDING_BASE_URL, EMBEDDING_TOKEN
+
+            embedding_client = AsyncOpenAI(
+                api_key=EMBEDDING_TOKEN,
+                base_url=EMBEDDING_BASE_URL,
+            )
+        pipeline = ExperienceDedupPipeline(embedding_client, resolved_config, runtime)
+        result = await pipeline.adeduplicate(
             new_records,
             library_records,
             new_source_name,
             library_source_name,
         )
+        if runtime is not None:
+            runtime.phase("finalize", "写入最终去重结果与 HTML 报告", 4)
+            result.report["monitoring"] = {
+                "state_file": "运行状态.json",
+                "events_file": "events.jsonl",
+                "progress_html": "progress.html",
+                "resume_enabled": resume,
+                "run_count": runtime.state["run_count"],
+            }
+            write_outputs(result, output_dir, apply=apply)
+            runtime.complete(result.report)
+        return result
+    except BaseException as error:
+        if runtime is not None:
+            runtime.fail(error)
+        raise
     finally:
-        if owns_embedding_client:
+        if owns_embedding_client and embedding_client is not None:
             await embedding_client.close()
