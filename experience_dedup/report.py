@@ -668,6 +668,20 @@ dialog::backdrop{background:rgba(15,23,42,.58);backdrop-filter:blur(2px)}
         <div class="sub-kpi-strip" id="sub-kpis"></div>
 
         <div class="bento-12">
+          <div class="panel col-12">
+            <div class="panel-head">
+              <div>
+                <h3>入库相似度分布与动态阈值</h3>
+                <p>全部有效候选经验对的 S_final 核密度曲线、双峰低谷与本次实际生效阈值</p>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="pair-summary" id="threshold-summary"></div>
+              <svg id="threshold-chart" viewBox="0 0 1000 340" role="img" aria-label="S_final 相似度分布与动态阈值" style="display:block;width:100%;height:auto;min-height:280px"></svg>
+              <div class="muted" id="threshold-details"></div>
+            </div>
+          </div>
+
           <div class="panel col-7">
             <div class="panel-head">
               <div>
@@ -684,8 +698,8 @@ dialog::backdrop{background:rgba(15,23,42,.58);backdrop-filter:blur(2px)}
           <div class="panel col-5">
             <div class="panel-head">
               <div>
-                <h3>候选生成与剪枝效率</h3>
-                <p>相似度上界剪枝节省的 instructions 精排开销</p>
+                <h3>候选生成与计算规模</h3>
+                <p>动态阈值需要完整分布，入库低相似候选同样参与 S_final 计算</p>
               </div>
             </div>
             <div class="panel-body">
@@ -879,6 +893,7 @@ const report = data.report || {};
 const input = report.input || {};
 const output = report.output || {};
 const scoring = report.scoring || {};
+const thresholdAnalysis = report.threshold_analysis || {};
 const high = (data.high_confidence_pairs || []).map((p, i) => ({ ...p, _key: "high-" + i }));
 const reviews = (data.review_pairs || []).map((p, i) => ({ ...p, _key: "review-" + i }));
 const libraryUpdates = data.library_updates || [];
@@ -973,10 +988,10 @@ const actionNames = {
 const reasonNames = {
   WITHIN_TASK_MERGE_THRESHOLD: "批次内 task 达到极度相似合并门槛",
   WITHIN_TASK_BELOW_MERGE_THRESHOLD: "批次内 task 低于合并门槛",
-  TASK_THRESHOLD: "task 达到门槛",
-  FINAL_THRESHOLD: "综合分达到高置信门槛",
-  FINAL_REVIEW_THRESHOLD: "综合分进入疑似区间",
-  TASK_REVIEW_THRESHOLD: "task 高相似，进入复核",
+  TASK_THRESHOLD: "instructions 缺失，task 达到高置信阈值 0.85",
+  FINAL_THRESHOLD: "综合分达到本次动态或预设高置信阈值",
+  FINAL_REVIEW_THRESHOLD: "综合分进入本次动态或预设灰度区",
+  TASK_REVIEW_THRESHOLD: "instructions 缺失，task 进入灰度区 0.80–0.85",
   INSTRUCTION_REVIEW_THRESHOLD: "instructions 高相似，进入复核",
   TASK_MISSING: "task 缺失",
   INSTRUCTIONS_MISSING_OR_NOT_COMPUTED: "instructions 缺失或未计算",
@@ -1070,6 +1085,96 @@ const crossDup = Number(output.cross_file_duplicates || 0);
 const heldForReview = Number(output.held_for_review || 0);
 const issues = report.data_issues || {};
 const issueTotal = Object.values(issues).reduce((acc, v) => acc + Number(v || 0), 0);
+
+(function renderThresholdAnalysis() {
+  const summary = $("threshold-summary");
+  const dynamic = thresholdAnalysis.status === "dynamic";
+  summary.appendChild(badge(dynamic ? "动态双峰阈值" : "预设阈值回退", dynamic ? "green" : "orange"));
+  summary.appendChild(badge("有效候选对 " + integer(thresholdAnalysis.sample_count), "blue"));
+  summary.appendChild(badge("疑似下限 " + fmt(thresholdAnalysis.review_threshold, 4), "orange"));
+  summary.appendChild(badge("高置信阈值 " + fmt(thresholdAnalysis.duplicate_threshold, 4), "green"));
+  for (const [label, value] of [
+    ["低相似峰", thresholdAnalysis.low_peak],
+    ["高相似峰", thresholdAnalysis.high_peak],
+    ["低谷", thresholdAnalysis.valley]
+  ]) {
+    if (value !== null && value !== undefined) summary.appendChild(badge(label + " " + fmt(value, 4)));
+  }
+  const reasons = thresholdAnalysis.reasons || [];
+  $("threshold-details").textContent = reasons.length
+    ? "回退原因：" + reasons.join(" · ")
+    : "稳定性检查通过；灰度区取多组平滑曲线低谷平坦区域边界的中位数。";
+
+  const svg = $("threshold-chart");
+  const ns = "http://www.w3.org/2000/svg";
+  function snode(tag, attrs, text) {
+    const element = document.createElementNS(ns, tag);
+    for (const [key, value] of Object.entries(attrs || {})) element.setAttribute(key, String(value));
+    if (text !== undefined) element.textContent = String(text);
+    return element;
+  }
+  const curves = thresholdAnalysis.curves || [];
+  if (!curves.length) {
+    svg.appendChild(snode("text", { x: 500, y: 165, "text-anchor": "middle", fill: "#64748b", "font-size": 16 }, "有效候选样本不足，本次使用预设阈值"));
+    return;
+  }
+  const width = 1000;
+  const height = 340;
+  const margin = { left: 66, right: 24, top: 28, bottom: 54 };
+  const plotW = width - margin.left - margin.right;
+  const plotH = height - margin.top - margin.bottom;
+  const xValues = curves.flatMap(curve => curve.x || []);
+  const yValues = curves.flatMap(curve => curve.density || []);
+  const xMin = Math.min(...xValues);
+  const xMax = Math.max(...xValues);
+  const yMax = Math.max(1e-9, ...yValues) * 1.08;
+  const sx = value => margin.left + (Number(value) - xMin) / Math.max(1e-9, xMax - xMin) * plotW;
+  const sy = value => margin.top + plotH - Number(value) / yMax * plotH;
+  const review = Number(thresholdAnalysis.review_threshold);
+  const duplicate = Number(thresholdAnalysis.duplicate_threshold);
+  svg.appendChild(snode("rect", {
+    x: sx(review), y: margin.top, width: Math.max(0, sx(duplicate) - sx(review)), height: plotH,
+    fill: "#f59e0b", opacity: 0.15
+  }));
+  svg.appendChild(snode("rect", {
+    x: sx(duplicate), y: margin.top, width: Math.max(0, width - margin.right - sx(duplicate)), height: plotH,
+    fill: "#10b981", opacity: 0.06
+  }));
+  for (let index = 0; index <= 5; index++) {
+    const value = xMin + (xMax - xMin) * index / 5;
+    const x = sx(value);
+    svg.appendChild(snode("line", { x1: x, y1: margin.top, x2: x, y2: margin.top + plotH, stroke: "#e2e8f0" }));
+    svg.appendChild(snode("text", { x, y: height - 30, "text-anchor": "middle", fill: "#64748b", "font-size": 12 }, fmt(value, 2)));
+  }
+  for (let index = 0; index <= 4; index++) {
+    const value = yMax * index / 4;
+    const y = sy(value);
+    svg.appendChild(snode("line", { x1: margin.left, y1: y, x2: width - margin.right, y2: y, stroke: "#e2e8f0" }));
+    svg.appendChild(snode("text", { x: margin.left - 9, y: y + 4, "text-anchor": "end", fill: "#64748b", "font-size": 11 }, fmt(value, 2)));
+  }
+  curves.forEach((curve, index) => {
+    const points = (curve.x || []).map((value, pointIndex) => sx(value) + "," + sy(curve.density[pointIndex])).join(" ");
+    svg.appendChild(snode("polyline", {
+      points, fill: "none", stroke: "#2563eb", "stroke-width": index === 1 ? 2.6 : 1.5,
+      opacity: index === 1 ? 0.95 : 0.35
+    }));
+  });
+  for (const [value, color, label, dash] of [
+    [review, "#d97706", "疑似下限", ""],
+    [duplicate, "#059669", "高置信阈值", ""],
+    [thresholdAnalysis.low_peak, "#64748b", "低相似峰", "5 4"],
+    [thresholdAnalysis.high_peak, "#64748b", "高相似峰", "5 4"],
+    [thresholdAnalysis.valley, "#dc2626", "低谷", "3 3"]
+  ]) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) continue;
+    const x = sx(value);
+    svg.appendChild(snode("line", { x1: x, y1: margin.top, x2: x, y2: margin.top + plotH, stroke: color, "stroke-width": 1.8, "stroke-dasharray": dash }));
+    svg.appendChild(snode("text", { x, y: margin.top - 9, "text-anchor": "middle", fill: color, "font-size": 11 }, label));
+  }
+  svg.appendChild(snode("text", { x: margin.left + plotW / 2, y: height - 5, "text-anchor": "middle", fill: "#334155", "font-size": 13 }, "S_final"));
+  const yTitle = snode("text", { x: 16, y: margin.top + plotH / 2, fill: "#334155", "font-size": 13, transform: "rotate(-90 16 " + (margin.top + plotH / 2) + ")", "text-anchor": "middle" }, "密度");
+  svg.appendChild(yTitle);
+})();
 
 $("topbar-chip").textContent =
   "输入 " + integer(newIn) + " · 批内去重后 " + integer(afterWithin) + " · 库内重复 " + integer(crossDup) + " · 待新增 " + integer(newOut);

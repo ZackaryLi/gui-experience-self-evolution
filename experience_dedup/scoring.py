@@ -7,6 +7,7 @@ import numpy as np
 from .models import CandidatePair, Decision, DedupConfig, Experience, PairScore
 from .normalize import normalize_embedding_text
 from .runtime import DedupRuntime
+from .thresholds import ThresholdAssessment, analyze_dynamic_threshold
 
 
 class EmbeddingError(RuntimeError):
@@ -192,6 +193,7 @@ def _classify(
     left: Experience,
     right: Experience,
     config: DedupConfig,
+    threshold_assessment: ThresholdAssessment,
 ) -> None:
     reasons: List[str] = []
     if pair.s_task is not None and pair.s_inst is not None:
@@ -199,57 +201,33 @@ def _classify(
             config.task_weight * pair.s_task
             + config.instruction_weight * pair.s_inst
         )
-        high_confidence = (
-            pair.s_task >= config.task_threshold
-            and pair.s_final >= config.duplicate_threshold
-        )
-        if high_confidence:
+    if pair.s_task is None:
+        pair.decision = Decision.INSUFFICIENT
+        pair.reasons = ("TASK_MISSING",)
+        return
+    if pair.s_inst is None:
+        reasons.append("INSTRUCTIONS_MISSING_OR_NOT_COMPUTED")
+        if pair.s_task >= config.task_threshold:
             pair.decision = Decision.DUPLICATE
-            reasons.extend(["TASK_THRESHOLD", "FINAL_THRESHOLD"])
-            jaccard, lcs, similarity = content_similarity(left.content, right.content)
-            pair.content_jaccard = jaccard
-            pair.content_lcs = lcs
-            pair.content_similarity = similarity
-            if config.generic_cross_app_review and (left.is_generic != right.is_generic):
-                pair.decision = Decision.REVIEW
-                reasons.append("GENERIC_CROSS_APP_REVIEW_ONLY")
-            elif config.content_guard_enabled:
-                if similarity is None and config.content_guard_missing_review:
-                    pair.decision = Decision.REVIEW
-                    reasons.append("CONTENT_GUARD_UNAVAILABLE")
-                elif similarity is not None and similarity < config.content_guard_threshold:
-                    pair.decision = Decision.REVIEW
-                    reasons.append("CONTENT_GUARD_DOWNGRADED")
-            pair.reasons = tuple(reasons)
-            return
-
-        if (
-            pair.s_final >= config.review_threshold
-            or pair.s_task >= config.task_review_threshold
-        ):
+            reasons.append("TASK_THRESHOLD")
+        elif pair.s_task >= config.task_review_threshold:
             pair.decision = Decision.REVIEW
-            if pair.s_final >= config.review_threshold:
-                reasons.append("FINAL_REVIEW_THRESHOLD")
-            if pair.s_task >= config.task_review_threshold:
-                reasons.append("TASK_REVIEW_THRESHOLD")
+            reasons.append("TASK_REVIEW_THRESHOLD")
         else:
             pair.decision = Decision.DISTINCT
             reasons.append("BELOW_REVIEW_THRESHOLD")
         pair.reasons = tuple(reasons)
         return
 
-    if pair.s_task is None:
-        reasons.append("TASK_MISSING")
-    if pair.s_inst is None:
-        reasons.append("INSTRUCTIONS_MISSING_OR_NOT_COMPUTED")
-    if pair.s_task is not None and pair.s_task >= config.task_review_threshold:
+    if pair.s_final >= threshold_assessment.duplicate_threshold:
+        pair.decision = Decision.DUPLICATE
+        reasons.append("FINAL_THRESHOLD")
+    elif pair.s_final >= threshold_assessment.review_threshold:
         pair.decision = Decision.REVIEW
-        reasons.append("TASK_REVIEW_THRESHOLD")
-    elif pair.s_inst is not None and pair.s_inst >= config.instruction_hit_threshold:
-        pair.decision = Decision.REVIEW
-        reasons.append("INSTRUCTION_REVIEW_THRESHOLD")
+        reasons.append("FINAL_REVIEW_THRESHOLD")
     else:
-        pair.decision = Decision.INSUFFICIENT
+        pair.decision = Decision.DISTINCT
+        reasons.append("BELOW_REVIEW_THRESHOLD")
     pair.reasons = tuple(reasons)
 
 
@@ -275,6 +253,7 @@ class PairwiseScorer:
         self.embedding_client = embedding_client
         self.config = config
         self.runtime = runtime
+        self.threshold_assessment: Optional[ThresholdAssessment] = None
         self.stats = {
             "candidate_pairs": 0,
             "instruction_pairs_computed": 0,
@@ -338,21 +317,8 @@ class PairwiseScorer:
             pair = pairs[position]
             left = left_records[candidate.left_index]
             right = right_records[candidate.right_index]
-            if not left.instructions or not right.instructions:
+            if pair.s_task is None or not left.instructions or not right.instructions:
                 continue
-            if pair.s_task is not None:
-                upper_bound = (
-                    self.config.task_weight * pair.s_task
-                    + self.config.instruction_weight
-                )
-                if (
-                    upper_bound < self.config.review_threshold
-                    and pair.s_task < self.config.task_review_threshold
-                ):
-                    pair.decision = Decision.DISTINCT
-                    pair.reasons = ("BELOW_REVIEW_UPPER_BOUND",)
-                    self.stats["pruned_pairs"] += 1
-                    continue
             instruction_candidate_positions.append(position)
 
         instruction_texts: List[str] = []
@@ -385,13 +351,16 @@ class PairwiseScorer:
             pair.s_inst = s_inst
             self.stats["instruction_pairs_computed"] += 1
 
+        self.threshold_assessment = analyze_dynamic_threshold(
+            [pair.s_final for pair in pairs if pair.s_final is not None],
+            self.config,
+        )
         for pair, candidate in zip(pairs, candidates):
-            if pair.decision == Decision.DISTINCT and pair.reasons == ("BELOW_REVIEW_UPPER_BOUND",):
-                continue
             _classify(
                 pair,
                 left_records[candidate.left_index],
                 right_records[candidate.right_index],
                 self.config,
+                self.threshold_assessment,
             )
         return pairs

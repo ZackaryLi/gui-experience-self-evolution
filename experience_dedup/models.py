@@ -24,10 +24,23 @@ class DedupConfig:
     within_task_merge_threshold: float = 0.90
     task_weight: float = 0.85
     instruction_weight: float = 0.15
-    task_threshold: float = 0.80
-    duplicate_threshold: float = 0.83
+    task_threshold: float = 0.85
+    duplicate_threshold: float = 0.72
     review_threshold: float = 0.70
-    task_review_threshold: float = 0.90
+    task_review_threshold: float = 0.80
+    dynamic_threshold_enabled: bool = True
+    dynamic_min_samples: int = 500
+    dynamic_bandwidth_factors: Tuple[float, ...] = (0.8, 1.0, 1.2)
+    dynamic_min_peak_fraction: float = 0.05
+    dynamic_min_peak_height_ratio: float = 0.10
+    dynamic_min_peak_separation: float = 0.10
+    dynamic_max_valley_density_ratio: float = 0.70
+    dynamic_max_threshold_spread: float = 0.03
+    dynamic_valley_rise_ratio: float = 0.10
+    dynamic_min_duplicate_threshold: float = 0.62
+    dynamic_max_duplicate_threshold: float = 0.82
+    dynamic_max_review_width: float = 0.20
+    dynamic_grid_size: int = 512
     content_guard_enabled: bool = False
     content_guard_threshold: float = 0.20
     content_guard_missing_review: bool = False
@@ -35,7 +48,7 @@ class DedupConfig:
     pair_block_size: int = 512
     embedding_batch_size: int = 64
     normalization_version: str = "1"
-    parameter_version: str = "v3.0"
+    parameter_version: str = "v4.0"
 
     def __post_init__(self) -> None:
         if self.task_weight < 0 or self.instruction_weight < 0:
@@ -59,7 +72,32 @@ class DedupConfig:
             if not 0 <= value <= 1:
                 raise ValueError(f"{name} 必须位于 [0, 1]")
         if self.review_threshold > self.duplicate_threshold:
-            raise ValueError("疑似阈值不能高于高置信阈值")
+            raise ValueError("综合分疑似下限不能高于高置信阈值")
+        if self.task_review_threshold > self.task_threshold:
+            raise ValueError("task 疑似下限不能高于高置信阈值")
+        for name in (
+            "dynamic_min_peak_fraction",
+            "dynamic_min_peak_height_ratio",
+            "dynamic_min_peak_separation",
+            "dynamic_max_valley_density_ratio",
+            "dynamic_max_threshold_spread",
+            "dynamic_valley_rise_ratio",
+            "dynamic_min_duplicate_threshold",
+            "dynamic_max_duplicate_threshold",
+            "dynamic_max_review_width",
+        ):
+            value = getattr(self, name)
+            if not 0 <= value <= 1:
+                raise ValueError(f"{name} 必须位于 [0, 1]")
+        if self.dynamic_min_duplicate_threshold > self.dynamic_max_duplicate_threshold:
+            raise ValueError("动态高置信阈值上下限顺序错误")
+        if self.dynamic_min_samples <= 0 or self.dynamic_grid_size < 64:
+            raise ValueError("动态阈值样本量必须为正数，网格数至少为 64")
+        if (
+            not self.dynamic_bandwidth_factors
+            or any(factor <= 0 for factor in self.dynamic_bandwidth_factors)
+        ):
+            raise ValueError("动态阈值带宽系数必须为正数")
         if self.pair_block_size <= 0 or self.embedding_batch_size <= 0:
             raise ValueError("批大小必须为正整数")
         if not self.model.strip():

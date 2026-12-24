@@ -12,7 +12,7 @@ from .storage import read_jsonl
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="基于 task / instructions 双路向量的轻量经验去重")
+    parser = argparse.ArgumentParser(description="批内 task 相似组合并与入库双路向量去重")
     parser.add_argument("--new", required=True, help="每日新增经验 JSONL；扩展名也可以是 .json")
     parser.add_argument("--library", help="既有经验库 JSONL")
     parser.add_argument("--output-dir", required=True, help="去重产物目录")
@@ -20,13 +20,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--apply", action="store_true", help="生成去重后新增经验和库内指令更新产物")
     parser.add_argument("--no-resume", action="store_true", help="清空当前目录检查点并重新计算")
     parser.add_argument("--no-progress", action="store_true", help="关闭命令行 tqdm 进度与 ETA")
-    parser.add_argument("--content-guard", action="store_true", help="高置信对 content 明显不一致时降级为疑似")
-    parser.add_argument("--content-guard-missing-review", action="store_true", help="启用保护时，content 缺失也降级为疑似")
+    parser.add_argument("--content-guard", action="store_true", help="兼容保留；入库动态判重不使用 content 降级")
+    parser.add_argument("--content-guard-missing-review", action="store_true", help="兼容保留；不影响入库动态判重")
     parser.add_argument("--instruction-hit-threshold", type=float, default=0.85)
-    parser.add_argument("--task-threshold", type=float, default=0.80)
-    parser.add_argument("--duplicate-threshold", type=float, default=0.83)
-    parser.add_argument("--review-threshold", type=float, default=0.70)
-    parser.add_argument("--task-review-threshold", type=float, default=0.90)
+    parser.add_argument("--task-threshold", type=float, default=0.85, help="instructions 缺失时的 task 高置信阈值")
+    parser.add_argument("--duplicate-threshold", type=float, default=0.72, help="动态分布不稳定时的综合分高置信预设")
+    parser.add_argument("--review-threshold", type=float, default=0.70, help="动态分布不稳定时的综合分疑似预设")
+    parser.add_argument("--task-review-threshold", type=float, default=0.80, help="instructions 缺失时的 task 疑似下限")
     return parser
 
 

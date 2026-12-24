@@ -26,6 +26,7 @@ from .normalize import (
 from .scoring import PairwiseScorer, content_nodes
 from .runtime import DedupRuntime
 from .storage import write_outputs
+from .thresholds import analyze_dynamic_threshold
 
 
 def _merge_instructions_into_experience(keeper: Experience, donor: Experience) -> Experience:
@@ -235,6 +236,10 @@ class ExperienceDedupPipeline:
                 3,
                 restored=True,
             )
+        self.scorer.threshold_assessment = analyze_dynamic_threshold(
+            [pair.s_final for pair in cross_pairs if pair.s_final is not None],
+            self.config,
+        )
         cross_high = [pair for pair in cross_pairs if pair.decision == Decision.DUPLICATE]
         cross_reviews = [
             pair for pair in cross_pairs
@@ -267,6 +272,7 @@ class ExperienceDedupPipeline:
             "duration_seconds": round(time.perf_counter() - started, 6),
             "parameter_version": self.config.parameter_version,
             "config": asdict(self.config),
+            "threshold_analysis": self.scorer.threshold_assessment.to_dict(),
             "input": {
                 "new_experiences": len(original_new),
                 "library_experiences": len(original_library),
