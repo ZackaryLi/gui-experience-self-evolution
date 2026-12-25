@@ -40,7 +40,7 @@ from .verdict import (
 )
 
 from .intent_gating import BandedGatingConfig, gate_cluster_pair, merge_gated_clusters
-from .experience_monitor import ExperienceMonitor
+from .experience_monitor import ExperienceMonitor, has_experience_in_difficulty
 
 LOG_FILE = "run.log"
 MAX_LLM_CONCURRENCY = 6
@@ -2448,6 +2448,149 @@ class TrajectoryRoutingPipeline:
 
         return selected
 
+    def _compute_cluster_experience_coverage(self, routed_trajectories: t.List[dict]) -> dict:
+        """Stage 3 全量重算：按 (category, app, intent) 统计簇的经验覆盖分类并打标。
+
+        口径（2026-12-25 用户决策）：
+        - 携带判定只看 difficulty（has_experience_in_difficulty，与监控解析同源）；
+          recall_pue 不参与。
+        - 簇分类三档：all（所有轨迹携带）/ mixed（部分携带）/ none（全不携带）。
+        - focus 判据采用严格口径：仅 none 簇的成员打 focus_cluster=True。
+        - 覆盖统计包含 rejection 与 verdict_llm_failed 轨迹（防"唯一携带轨迹
+          卡在待重试文件"导致簇分类抖动）；它们不进入 routed 打标（无 verdict），
+          只参与簇级聚合与分析文件。parse_failed 无 difficulty/簇标签，天然不参与。
+
+        返回覆盖统计 dict（用于 log 汇总与落盘）；同时把
+        cluster_experience_class / focus_cluster / cluster_experience_stats
+        写入 routed_trajectories 每条轨迹。
+        """
+        from collections import Counter
+
+        # 1. 收集覆盖统计源：routed 全量 + rejection + verdict_llm_failed
+        #    （全部已含 difficulty 与簇标签——normalize 的 part_1 保留了两者）
+        def _iter_coverage_records():
+            for rec in routed_trajectories:
+                yield rec
+            for path in (self.rejection_trajectories_path, self.verdict_llm_failed_trajectories_path):
+                if not path or not path.exists():
+                    continue
+                with open(path, "r", encoding="utf-8") as f_cov:
+                    for line in f_cov:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            yield json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+
+        # 2. 按 (category, app, intent) 聚合：总数 / 携带数 / difficulty 取值分布
+        cluster_stats: t.Dict[t.Tuple[str, str, str], dict] = defaultdict(
+            lambda: {"total": 0, "carried": 0, "difficulty_values": Counter()}
+        )
+        for rec in _iter_coverage_records():
+            cat_obj = rec.get("category")
+            cat = cat_obj.get("category", "") if isinstance(cat_obj, dict) else (
+                cat_obj if isinstance(cat_obj, str) else "")
+            app = rec.get("app", "") or ""
+            intent = rec.get("intent_cluster_name") or rec.get("cluster_name") or "未识别意图"
+            stats = cluster_stats[(cat, app, intent)]
+            stats["total"] += 1
+            difficulty_raw = str(rec.get("difficulty", "") or "").strip()
+            stats["difficulty_values"][difficulty_raw or "(空)"] += 1
+            if has_experience_in_difficulty(rec.get("difficulty")):
+                stats["carried"] += 1
+
+        # 3. 簇分类：all / mixed / none（严格口径：仅 none → focus）
+        cluster_class: t.Dict[t.Tuple[str, str, str], str] = {}
+        cluster_payload: t.List[dict] = []
+        for key in sorted(cluster_stats.keys()):
+            stats = cluster_stats[key]
+            if stats["carried"] == 0:
+                cls = "none"
+            elif stats["carried"] >= stats["total"]:
+                cls = "all"
+            else:
+                cls = "mixed"
+            cluster_class[key] = cls
+            cluster_payload.append({
+                "category": key[0], "app": key[1], "intent": key[2],
+                "class": cls,
+                "focus": cls == "none",
+                "total": stats["total"],
+                "carried_count": stats["carried"],
+                "carried_ratio": round(stats["carried"] / stats["total"], 4) if stats["total"] else 0.0,
+                "difficulty_values": dict(stats["difficulty_values"]),
+            })
+
+        # 4. routed 轨迹打标（rejection/verdict_llm_failed 不打标：不进 routed 产物）
+        for rec in routed_trajectories:
+            cat_obj = rec.get("category")
+            cat = cat_obj.get("category", "") if isinstance(cat_obj, dict) else (
+                cat_obj if isinstance(cat_obj, str) else "")
+            app = rec.get("app", "") or ""
+            intent = rec.get("intent_cluster_name") or rec.get("cluster_name") or "未识别意图"
+            key = (cat, app, intent)
+            cls = cluster_class.get(key, "none")
+            stats = cluster_stats.get(key, {})
+            rec["cluster_experience_class"] = cls
+            rec["focus_cluster"] = cls == "none"
+            rec["cluster_experience_stats"] = {
+                "total": stats.get("total", 0),
+                "carried_count": stats.get("carried", 0),
+            }
+
+        # 5. 覆盖分析文件落盘（簇级汇总 + 携带者轨迹名单）
+        coverage_path = self.save_path / "cluster_experience_coverage.json"
+        carried_by_cluster: t.Dict[t.Tuple[str, str, str], t.List[dict]] = defaultdict(list)
+        for rec in routed_trajectories:
+            if has_experience_in_difficulty(rec.get("difficulty")):
+                cat_obj = rec.get("category")
+                cat = cat_obj.get("category", "") if isinstance(cat_obj, dict) else (
+                    cat_obj if isinstance(cat_obj, str) else "")
+                app = rec.get("app", "") or ""
+                intent = rec.get("intent_cluster_name") or rec.get("cluster_name") or "未识别意图"
+                carried_by_cluster[(cat, app, intent)].append({
+                    "sessionid": rec.get("sessionid"),
+                    "difficulty": str(rec.get("difficulty", "") or "").strip(),
+                })
+        coverage_payload = {
+            "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "criteria": {
+                "carries_definition": "difficulty 解析出至少一个经验 ID（PuE/PE/rule，含多值逗号分隔）",
+                "focus_rule": "严格口径：仅全不携带（none）的簇为焦点簇",
+                "coverage_sources": [
+                    "filtered_routed(success+failure)",
+                    "rejected_trajectories",
+                    "verdict_llm_failed_trajectories",
+                ],
+            },
+            "cluster_count": len(cluster_payload),
+            "class_distribution": dict(Counter(c["class"] for c in cluster_payload)),
+            "clusters": cluster_payload,
+            "carried_trajectories_by_cluster": {
+                f"{k[0]}|{k[1]}|{k[2]}": v for k, v in sorted(carried_by_cluster.items())
+            },
+        }
+        try:
+            with open(coverage_path, "w", encoding="utf-8") as f_cov:
+                json.dump(coverage_payload, f_cov, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self.log(f"⚠️ 簇经验覆盖分析文件写入失败: {e}")
+
+        # 6. log 汇总：三类簇的数量与占比
+        n_all = sum(1 for c in cluster_payload if c["class"] == "all")
+        n_mixed = sum(1 for c in cluster_payload if c["class"] == "mixed")
+        n_none = sum(1 for c in cluster_payload if c["class"] == "none")
+        n_total = len(cluster_payload) or 1
+        self.log(
+            f"📊 簇经验覆盖分类 -> all: {n_all} ({n_all/n_total:.1%}) | "
+            f"mixed: {n_mixed} ({n_mixed/n_total:.1%}) | "
+            f"none: {n_none} ({n_none/n_total:.1%}) | "
+            f"焦点簇(none): {n_none} 个，分析文件: {coverage_path.name}"
+        )
+        return coverage_payload
+
     async def _split_routed_by_intent(self):
         """对 filtered_routed_trajectories.jsonl 按意图进行再分流：
         意图下所有轨迹 completion_status 均为 failed → 该意图下全部数据为 OOD；
@@ -2556,6 +2699,12 @@ class TrajectoryRoutingPipeline:
 
                 routed_trajectories = success_trajectories + failure_trajectories
                 if routed_trajectories:
+                    # 簇经验覆盖分类（Stage 3 全量重算，2026-12-25）：
+                    # 在写入 filtered_routed 之前打标，标记随 routed 落盘并
+                    # 经 _split_routed_by_intent 原样流入 IND/OOD 分流文件。
+                    # 覆盖统计同时纳入 rejection 与 verdict_llm_failed（防分类抖动）。
+                    self._compute_cluster_experience_coverage(routed_trajectories)
+
                     with open(self.filtered_routed_trajectories_path, "w", encoding="utf-8") as f:
                         for d in routed_trajectories:
                             d.update({

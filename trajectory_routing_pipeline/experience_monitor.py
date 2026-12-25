@@ -100,6 +100,19 @@ def parse_difficulty(value: t.Any) -> t.List[str]:
     return [_OTHER_KEY]
 
 
+def has_experience_in_difficulty(value: t.Any) -> bool:
+    """轨迹 difficulty 是否携带经验（簇级经验覆盖标记的判定谓词，2026-12-25）。
+
+    口径与 parse_difficulty 同源（零漂移）：
+    - difficulty 解析出至少一个经验 ID（PuE-xxx / PE-xxx / rule-xxx，含多值
+      逗号分隔形态）→ 携带经验；
+    - 类别值（easy/medium/hard/tool/new_task/blocked）、空、缺失、范围外
+      （other）→ 不携带；
+    - recall_pue 不参与判定（只看 difficulty，用户口径 2026-12-25）。
+    """
+    return any(_is_experience_id(key) for key in parse_difficulty(value))
+
+
 def _default_daily_metrics() -> dict:
     return {
         "recall": 0,
