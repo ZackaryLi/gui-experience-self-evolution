@@ -113,6 +113,46 @@ def has_experience_in_difficulty(value: t.Any) -> bool:
     return any(_is_experience_id(key) for key in parse_difficulty(value))
 
 
+def _normalize_recall_list(value: t.Any) -> t.List[str]:
+    """recall_pue 规范化（2026-12-30 修复）：兼容三种历史与上游形态。
+
+    背景：原始轨迹的 recallPuE 实际为 JSON 字符串（如 '["PuE-1","PuE-30"]'），
+    旧实现对字符串迭代 = 逐字符遍历，_is_experience_id 逐字符过滤后
+    recalled 恒空 → recall 统计静默归零、recall_missing_usage 全量误计。
+
+    规范化规则：
+    - 列表 → 逐项 str 化（保序去空）；
+    - 字符串：
+      - JSON 数组形态 → json.loads 解析为列表（解析成功且为列表）；
+      - 裸逗号分隔串（'PuE-1,PuE-2'）→ 逗号拆分（与 parse_difficulty
+        多值口径一致；坏 JSON 也走这条兜底）；
+    - 其他标量/None → 空列表。
+
+    单点收口于 _apply_observe 入口：新写入事件与历史 events.jsonl 回放
+    （字符串形态已落盘）都经此规范化，历史数据重放时自愈。
+    """
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if x is not None and str(x).strip()]
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed
+                            if x is not None and str(x).strip()]
+            except json.JSONDecodeError:
+                # 坏 JSON：剥掉首尾数组装饰符后按逗号兜底拆分
+                #（'["PuE-1", PuE-30' → 'PuE-1'+'PuE-30'）
+                text = text.lstrip("[").rstrip("]").strip()
+        # 逗号拆分兜底：剥掉各项的 JSON 引号装饰（'"PuE-1"' → 'PuE-1'）
+        return [x.strip().strip('"').strip("'").strip()
+                for x in text.split(",") if x.strip().strip('"').strip("'").strip()]
+    return []
+
+
 def _default_daily_metrics() -> dict:
     return {
         "recall": 0,
@@ -225,7 +265,9 @@ class ExperienceMonitor:
     def _apply_observe(self, event: dict):
         date = event["stat_date"]
         keys = parse_difficulty(event.get("difficulty"))
-        recall_list = event.get("recall_pue") or []
+        # 2026-12-30 修复：recall_pue 可能是 JSON 字符串/裸逗号串/列表三种
+        # 形态，统一规范化后再消费（历史 events 回放同样经过此处自愈）
+        recall_list = _normalize_recall_list(event.get("recall_pue"))
         total_step = event.get("total_step")
 
         if event.get("date_estimated"):

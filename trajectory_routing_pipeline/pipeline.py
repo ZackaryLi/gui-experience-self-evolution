@@ -40,7 +40,9 @@ from .verdict import (
 )
 
 from .intent_gating import BandedGatingConfig, gate_cluster_pair, merge_gated_clusters
-from .experience_monitor import ExperienceMonitor, has_experience_in_difficulty
+from .experience_monitor import (
+    ExperienceMonitor, has_experience_in_difficulty, _normalize_recall_list,
+)
 
 LOG_FILE = "run.log"
 MAX_LLM_CONCURRENCY = 6
@@ -735,7 +737,10 @@ class TrajectoryRoutingPipeline:
             "app": app,
             "intent_scene": intent_scene,
             # 经验监控字段：召回列表、实际使用/难度、原始总步数、统计日期
-            "recall_pue": trajectory.get("recallPuE") or [],
+            # 2026-12-30 修复：recallPuE 实际为 JSON 字符串（'["PuE-1",...]'），
+            # 源头规范化为列表——events.jsonl 权威明细存干净形态，未来消费方
+            # 不再踩坑；monitor 侧单点收口兜底历史回放
+            "recall_pue": _normalize_recall_list(trajectory.get("recallPuE")),
             "difficulty": str(trajectory.get("difficulty", "") or "").strip(),
             "total_step": trajectory.get("totalStep"),
             "stat_date": self._extract_stat_date(trajectory),
