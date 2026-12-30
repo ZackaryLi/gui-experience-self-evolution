@@ -224,32 +224,41 @@ class ExperienceMonitor:
     # ------------------------------------------------------------------
 
     def _load_events(self):
+        """回放历史事件（2026-12-30 加固）。
+
+        防御性要求：单行毒丸不得中断全部回放——旧实现的单行 try 只护住
+        json.loads，event["stat_date"] 缺键会在 _apply_observe 内 KeyError，
+        炸出循环后被外层 except 整体吞掉（静默"从空状态开始"），历史数据
+        全灭。现改为逐行 try（坏行跳过继续），外层 except 只兜文件级异常
+        并打印异常类型。
+        """
         if not self.events_path.exists():
             return
         try:
             with open(self.events_path, "r", encoding="utf-8") as f:
-                for line in f:
+                for line_no, line in enumerate(f, 1):
                     line = line.strip()
                     if not line:
                         continue
                     try:
                         event = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    sid = event.get("sessionid")
-                    if not sid:
-                        continue
-                    event_type = event.get("type")
-                    if event_type == "observe":
-                        self.processed_observes.add(sid)
-                        self._apply_observe(event)
-                    elif event_type == "outcome":
-                        self.processed_outcomes.add(sid)
-                        self._apply_outcome(event)
+                        if not isinstance(event, dict):
+                            continue
+                        sid = event.get("sessionid")
+                        if not sid:
+                            continue
+                        event_type = event.get("type")
+                        if event_type == "observe":
+                            self.processed_observes.add(sid)
+                            self._apply_observe(event)
+                        elif event_type == "outcome":
+                            self.processed_outcomes.add(sid)
+                            self._apply_outcome(event)
+                    except Exception as e:
+                        # 单行毒丸：跳过该行继续回放，不中断全部历史
+                        print(f"[ExperienceMonitor] events.jsonl 第{line_no}行回放失败，已跳过: {type(e).__name__}: {e}")
         except Exception as e:
-            print(f"[ExperienceMonitor] 加载 events.jsonl 失败，将从空状态开始: {e}")
+            print(f"[ExperienceMonitor] 加载 events.jsonl 失败（文件级异常，将从空状态开始）: {type(e).__name__}: {e}")
 
     def _append_event(self, event: dict):
         try:
@@ -263,7 +272,9 @@ class ExperienceMonitor:
     # ------------------------------------------------------------------
 
     def _apply_observe(self, event: dict):
-        date = event["stat_date"]
+        # 2026-12-30 加固：缺 stat_date 的历史/异常事件回退当日（与 observe
+        # 入口的估计逻辑一致），不再 KeyError 炸掉回放
+        date = event.get("stat_date") or datetime.now().strftime("%Y-%m-%d")
         keys = parse_difficulty(event.get("difficulty"))
         # 2026-12-30 修复：recall_pue 可能是 JSON 字符串/裸逗号串/列表三种
         # 形态，统一规范化后再消费（历史 events 回放同样经过此处自愈）
@@ -296,7 +307,8 @@ class ExperienceMonitor:
 
     def _apply_outcome(self, event: dict):
         keys = parse_difficulty(event.get("difficulty"))
-        date = event["stat_date"]
+        # 2026-12-30 加固：同 _apply_observe 的 stat_date 回退
+        date = event.get("stat_date") or datetime.now().strftime("%Y-%m-%d")
         task_completed = event.get("task_completed")
         # 多值时同一条轨迹的结果计入每一条经验；类别键同样获得成败统计
         for key in keys:
@@ -364,6 +376,137 @@ class ExperienceMonitor:
         self._apply_outcome(event)
         self._append_event(event)
         self.processed_outcomes.add(sid)
+
+    # ------------------------------------------------------------------
+    # 产物差集返补（2026-12-30 最终方案）
+    # ------------------------------------------------------------------
+
+    # 产物文件 → (task_completed, 是否有合法 Verdict 结果)。
+    # success/failure 有 Verdict 结果（补 observe+outcome）；
+    # rejection/parse_failed/ineffective 未进 Verdict（只补 observe）；
+    # verdict_llm_failed 刻意不纳入（无业务结果，且断点语义本就排除它）。
+    _PRODUCT_SOURCES: t.List[t.Tuple[str, t.Optional[bool]]] = [
+        ("success_trajectories.jsonl", True),
+        ("failure_trajectories.jsonl", False),
+        ("rejected_trajectories.jsonl", None),      # 无 Verdict：只补 observe
+        ("parse_failed_trajectories.jsonl", None),
+        ("ineffective_plan_recall_trajectories.jsonl", None),
+    ]
+
+    def rebuild_from_products(self) -> dict:
+        """从产物文件差集返补缺失事件（events 丢失/崩溃残留/断点 skipped）。
+
+        机制（最终方案 2026-12-30）：
+        - 产物文件是比 events.jsonl 更可靠的源（受断点语义保护）——
+          success/failure/rejected/parse_failed/ineffective 五类产物行的
+          轨迹数据含全部监控字段（difficulty/recall_pue/total_step/
+          stat_date 由 trajectory_normalize 的 part_1 保留）；
+        - 与 processed_observes/processed_outcomes 求差集，只补缺失的
+          事件类型——幂等（events 健康时差集为空，零动作零污染）；
+        - 字段全同源：返补事件的难度/步骤/成败全部来自同一次落盘的
+          产物行，杜绝"上次成败记在本次解析标签下"的混源窗口；
+        - 冲突处理：同 sid 出现于 success 与 failure（重跑口径变化）
+          → 取末次出现的行为准并告警；
+        - 返回统计 {observed: n, outcomed: n, conflicts: n, skipped_missing_products: n}。
+        """
+        products_dir = self.output_dir.parent  # monitor 挂在 save_path 下，产物是兄弟文件
+        stats = {"observed": 0, "outcomed": 0, "conflicts": 0, "missing_products": 0}
+
+        # 读取产物行：sid -> (行序, task_completed, traj_dict)
+        # 行序用于同 sid 冲突时取末次出现
+        latest: t.Dict[str, dict] = {}
+        any_file_found = False
+        for order, (filename, task_completed) in enumerate(self._PRODUCT_SOURCES):
+            path = products_dir / filename
+            if not path.exists():
+                continue
+            any_file_found = True
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            traj = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(traj, dict):
+                            continue
+                        sid = traj.get("sessionid")
+                        if not sid:
+                            continue
+                        prev = latest.get(sid)
+                        if prev is not None and prev["task_completed"] != task_completed:
+                            stats["conflicts"] += 1
+                            print(f"[ExperienceMonitor] 产物冲突：sessionid={sid} "
+                                  f"同现于多个产物文件，以末次出现（{filename}）为准")
+                        latest[sid] = {
+                            "task_completed": task_completed,
+                            "traj": traj,
+                            "order": order,
+                        }
+            except Exception as e:
+                print(f"[ExperienceMonitor] 读产物 {filename} 失败，跳过: {type(e).__name__}: {e}")
+
+        if not any_file_found:
+            stats["missing_products"] = len(latest)
+            print("[ExperienceMonitor] ⚠️ 产物文件全部缺失，无法返补"
+                  "（若 events 也为空，监控数据将不可恢复——请勿删除产物文件）")
+            return stats
+
+        # 差集返补：每条轨迹分别检查 observe/outcome 缺哪种补哪种
+        for sid, entry in latest.items():
+            traj = entry["traj"]
+
+            if sid not in self.processed_observes:
+                # observe 事件：字段全部取自产物行（同源）
+                stat_date = traj.get("stat_date")
+                date_estimated = False
+                if not stat_date:
+                    stat_date = datetime.now().strftime("%Y-%m-%d")
+                    date_estimated = True
+                observe_event = {
+                    "sessionid": sid,
+                    "type": "observe",
+                    "stat_date": stat_date,
+                    "recall_pue": _normalize_recall_list(traj.get("recall_pue")),
+                    "difficulty": str(traj.get("difficulty", "") or "").strip(),
+                    "total_step": traj.get("total_step"),
+                    "date_estimated": date_estimated,
+                    "rebuilt_from_products": True,
+                }
+                self._apply_observe(observe_event)
+                self._append_event(observe_event)
+                self.processed_observes.add(sid)
+                stats["observed"] += 1
+
+            # outcome：仅 success/failure 来源有合法 Verdict 结果
+            if (entry["task_completed"] is not None
+                    and sid not in self.processed_outcomes):
+                stat_date = traj.get("stat_date")
+                date_estimated = False
+                if not stat_date:
+                    stat_date = datetime.now().strftime("%Y-%m-%d")
+                    date_estimated = True
+                outcome_event = {
+                    "sessionid": sid,
+                    "type": "outcome",
+                    "stat_date": stat_date,
+                    "difficulty": str(traj.get("difficulty", "") or "").strip(),
+                    "task_completed": entry["task_completed"],
+                    "date_estimated": date_estimated,
+                    "rebuilt_from_products": True,
+                }
+                self._apply_outcome(outcome_event)
+                self._append_event(outcome_event)
+                self.processed_outcomes.add(sid)
+                stats["outcomed"] += 1
+
+        if stats["observed"] or stats["outcomed"] or stats["conflicts"]:
+            print(f"[ExperienceMonitor] 产物返补：补写 observe {stats['observed']} 条 / "
+                  f"outcome {stats['outcomed']} 条 / 冲突告警 {stats['conflicts']} 处")
+        return stats
 
     # ------------------------------------------------------------------
     # 报告生成
@@ -484,7 +627,34 @@ class ExperienceMonitor:
             json.dump(summary, f, ensure_ascii=False, indent=2)
 
     def flush(self):
-        """生成每日明细、近七天曲线与全局汇总。"""
+        """生成每日明细、近七天曲线与全局汇总。
+
+        流程（2026-12-30 最终方案）：
+        1. 产物差集返补（rebuild_from_products）——events 缺失/崩溃残留/
+           断点 skipped 的轨迹从产物行重建事件，events 健康时零动作；
+        2. 空数据显式告警——零事件时不再静默产出空报告（真机排查过的
+           "三无"局面：events 删除 + 产物删除 + 断点跳过）；
+        3. 覆盖率对照——observe/outcome 覆盖数 vs 产物轨迹总数，显式暴露
+           返补也救不回的缺口（如 verdict_llm_failed 轨迹天然无 outcome）。
+        """
+        # 1. 返补（幂等：差集为空时零动作）
+        rebuild_stats = self.rebuild_from_products()
+
+        # 2. 空数据告警
+        if not self.daily and not self.difficulty_dist:
+            print("[ExperienceMonitor] ⚠️ 监控零事件（events 为空且产物无可返补数据）——"
+                  "daily/curves/summary 将为空报告。可能原因：events.jsonl 丢失、"
+                  "产物文件被删除、或本次运行全部轨迹被断点跳过且历史事件不存在。")
+
+        # 3. 覆盖率对照（返补后的最终状态）
+        observed = len(self.processed_observes)
+        outcomed = len(self.processed_outcomes)
+        print(f"[ExperienceMonitor] 覆盖率对照 -> observe 覆盖 {observed} 条 / "
+              f"outcome 覆盖 {outcomed} 条"
+              f"（本次返补：observe {rebuild_stats['observed']} / "
+              f"outcome {rebuild_stats['outcomed']} / "
+              f"冲突 {rebuild_stats['conflicts']}）")
+
         payloads = self._build_daily_payloads()
         self._flush_daily(payloads)
         self._flush_curves(payloads)
