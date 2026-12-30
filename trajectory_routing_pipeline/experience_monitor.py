@@ -3,7 +3,9 @@
 
 设计要点：
 - events.jsonl 是权威明细，追加写，按 sessionid 去重，支持崩溃恢复。
-- daily / curves / summary 均为派生报告，可随时从 events 重算。
+- daily / summary 均为派生报告，可随时从 events 重算。
+  （curves 近七天曲线已移除 2026-12-30：输入数据通常只有一天，单点无法
+  构成曲线；跨天曲线由独立脚本基于 events/daily 数据另行绘制。）
 - observe 在预处理阶段调用，observe_outcome 在 Verdict 阶段调用。
 - difficulty 字段统一按字段统计（2026-12-22 口径修订）：不再区分"按经验 ID
   统计"与"难度分布桶"，每个合法取值（经验 ID PuE-xxx/PE-xxx/rule-xxx 或
@@ -21,7 +23,7 @@ import re
 import statistics
 import typing as t
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 _PUE_PATTERN = re.compile(r"^PuE-\d+$")
@@ -204,9 +206,7 @@ class ExperienceMonitor:
 
         self.events_path = self.output_dir / "events.jsonl"
         self.daily_dir = self.output_dir / "daily"
-        self.curves_dir = self.output_dir / "curves"
         self.daily_dir.mkdir(parents=True, exist_ok=True)
-        self.curves_dir.mkdir(parents=True, exist_ok=True)
 
         # (stat_date, pue_id) -> metrics
         self.daily: t.Dict[t.Tuple[str, str], dict] = defaultdict(_default_daily_metrics)
@@ -558,37 +558,6 @@ class ExperienceMonitor:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
 
-    def _flush_curves(self, payloads: t.Dict[str, dict]):
-        if not payloads:
-            return
-        all_dates = sorted(payloads.keys())
-        latest = datetime.strptime(all_dates[-1], "%Y-%m-%d").date()
-        dates = [(latest - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
-
-        all_pues = sorted({pue for payload in payloads.values() for pue in payload["experiences"]})
-        success_rate = {pue: [] for pue in all_pues}
-        avg_steps = {pue: [] for pue in all_pues}
-
-        for date in dates:
-            experiences = payloads.get(date, {}).get("experiences", {})
-            for pue in all_pues:
-                metrics = experiences.get(pue)
-                if metrics is None:
-                    success_rate[pue].append(None)
-                    avg_steps[pue].append(None)
-                else:
-                    success_rate[pue].append(metrics["success_rate"])
-                    avg_steps[pue].append(metrics["avg_steps"])
-
-        curve_payload = {
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "dates": dates,
-            "success_rate": success_rate,
-            "avg_steps": avg_steps,
-        }
-        with open(self.curves_dir / "last_7d.json", "w", encoding="utf-8") as f:
-            json.dump(curve_payload, f, ensure_ascii=False, indent=2)
-
     def _flush_summary(self, payloads: t.Dict[str, dict]):
         pue_totals: t.Dict[str, dict] = defaultdict(lambda: {"recall": 0, "used": 0})
         for payload in payloads.values():
@@ -643,7 +612,7 @@ class ExperienceMonitor:
         # 2. 空数据告警
         if not self.daily and not self.difficulty_dist:
             print("[ExperienceMonitor] ⚠️ 监控零事件（events 为空且产物无可返补数据）——"
-                  "daily/curves/summary 将为空报告。可能原因：events.jsonl 丢失、"
+                  "daily/summary 将为空报告。可能原因：events.jsonl 丢失、"
                   "产物文件被删除、或本次运行全部轨迹被断点跳过且历史事件不存在。")
 
         # 3. 覆盖率对照（返补后的最终状态）
@@ -657,7 +626,6 @@ class ExperienceMonitor:
 
         payloads = self._build_daily_payloads()
         self._flush_daily(payloads)
-        self._flush_curves(payloads)
         self._flush_summary(payloads)
 
     def close(self):
